@@ -1,0 +1,6 @@
+{
+  "name": "Biryani House — Shop & Catering Management",
+  "description": "Manage daily biryani shop sales, catering degh bookings, customer ledgers, expenses, staff payroll, and Cash, Bank, EasyPaisa, and JazzCash balances.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
