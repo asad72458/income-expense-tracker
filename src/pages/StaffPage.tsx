@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BedDouble,
   CalendarCheck,
@@ -17,9 +17,12 @@ import {
   type ColumnDef,
 } from '../components/ColumnVisibilityMenu';
 import { Modal } from '../components/Modal';
+import { PaginationBar } from '../components/PaginationBar';
 import { useStore } from '../context/StoreContext';
-import type { EmploymentType, ExpenseMainCategory, StaffMember } from '../types/domain';
+import type { EmploymentType, ExpenseMainCategory, StaffMember, StaffPayment } from '../types/domain';
+import { type PaginationMeta, useCachedApi } from '../utils/apiCache';
 import {
+  type StaffSummary,
   computeStaffSummary,
   formatDisplayDate,
   formatPKR,
@@ -40,12 +43,40 @@ const STAFF_PAYMENT_COLUMNS: ColumnDef[] = [
 ];
 
 export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense }) => {
-  const { state, addStaffMember, updateStaffMember, toggleStaffAttendance, recordStaffPayment } =
-    useStore();
+  const {
+    state,
+    apiConfigured,
+    dataVersion,
+    addStaffMember,
+    updateStaffMember,
+    toggleStaffAttendance,
+    recordStaffPayment,
+  } = useStore();
 
   const [tab, setTab] = useState<'all' | EmploymentType>('all');
   const [selectedDate, setSelectedDate] = useState(state.settings.referenceDate);
+  const [page, setPage] = useState(1);
+  const [paymentsPage, setPaymentsPage] = useState(1);
   const salaryMonth = selectedDate.slice(0, 7);
+
+  useEffect(() => {
+    setPage(1);
+  }, [tab, selectedDate]);
+
+  const staffUrl = `/api/staff?page=${page}&limit=10&paymentsPage=${paymentsPage}&tab=${encodeURIComponent(tab)}&date=${encodeURIComponent(selectedDate)}`;
+  const { data: apiStaff } = useCachedApi<{
+    configured?: boolean;
+    items: Array<StaffSummary & { presentOnDate: boolean }>;
+    pagination: PaginationMeta;
+    recentPayments: Array<StaffPayment & { staffName: string }>;
+    paymentsPagination: PaginationMeta;
+    summary: {
+      totalStaff: number;
+      totalPaidMonth: number;
+      totalOutstandingPayroll: number;
+      accommodationExpenses: number;
+    };
+  }>(staffUrl, dataVersion, apiConfigured);
 
   const { visibleMap, isVisible, toggle, reset } = useColumnVisibility(
     'staff_payments',
@@ -110,13 +141,47 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
     );
   }, [state.staff, state.staffAttendance, state.staffPayments, salaryMonth]);
 
-  const summaries = useMemo(() => {
+  const localSummaries = useMemo(() => {
     return allSummaries.filter((s) => (tab === 'all' ? true : s.staff.employmentType === tab));
   }, [allSummaries, tab]);
 
+  const staffPagination: PaginationMeta = useMemo(() => {
+    if (apiStaff?.pagination) return apiStaff.pagination;
+    const total = localSummaries.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(page, totalPages), limit: 10, total, totalPages };
+  }, [apiStaff, localSummaries.length, page]);
+
+  const summaries = useMemo(() => {
+    if (apiStaff?.items) return apiStaff.items;
+    const start = (staffPagination.page - 1) * 10;
+    return localSummaries.slice(start, start + 10);
+  }, [apiStaff, localSummaries, staffPagination.page]);
+
+  const paymentsPagination: PaginationMeta = useMemo(() => {
+    if (apiStaff?.paymentsPagination) return apiStaff.paymentsPagination;
+    const total = state.staffPayments.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(paymentsPage, totalPages), limit: 10, total, totalPages };
+  }, [apiStaff, state.staffPayments.length, paymentsPage]);
+
+  const pagedStaffPayments = useMemo(() => {
+    if (apiStaff?.recentPayments) return apiStaff.recentPayments;
+    const start = (paymentsPagination.page - 1) * 10;
+    return state.staffPayments.slice(start, start + 10).map((p) => ({
+      ...p,
+      staffName: state.staff.find((m) => m.id === p.staffId)?.name || 'Staff',
+    }));
+  }, [apiStaff, state.staffPayments, state.staff, paymentsPagination.page]);
+
   const detailSummary = useMemo(
-    () => (detailStaffId ? allSummaries.find((s) => s.staff.id === detailStaffId) || null : null),
-    [allSummaries, detailStaffId],
+    () =>
+      detailStaffId
+        ? summaries.find((s) => s.staff.id === detailStaffId) ||
+          allSummaries.find((s) => s.staff.id === detailStaffId) ||
+          null
+        : null,
+    [summaries, allSummaries, detailStaffId],
   );
 
   const detailPayments = useMemo(() => {
@@ -128,6 +193,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
 
   const accommodationExpenses = useMemo(
     () =>
+      apiStaff?.summary.accommodationExpenses ??
       sumMoney(
         state.expenses
           .filter(
@@ -138,11 +204,16 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
           )
           .map((e) => e.amount),
       ),
-    [state.expenses, salaryMonth],
+    [apiStaff, state.expenses, salaryMonth],
   );
 
-  const totalOutstandingPayroll = sumMoney(summaries.map((s) => s.outstandingAmount));
-  const totalPaidMonth = sumMoney(summaries.map((s) => s.paidCurrentMonth));
+  const totalStaffCount = apiStaff?.summary.totalStaff ?? state.staff.length;
+  const totalOutstandingPayroll =
+    apiStaff?.summary.totalOutstandingPayroll ??
+    sumMoney(localSummaries.map((s) => s.outstandingAmount));
+  const totalPaidMonth =
+    apiStaff?.summary.totalPaidMonth ??
+    sumMoney(localSummaries.map((s) => s.paidCurrentMonth));
 
   const handleSaveStaff = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -219,7 +290,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
         <div className="px-4 py-2.5 flex items-center justify-between gap-2">
           <span className="text-[12px] font-medium text-[#64748B]">Team</span>
           <span className="font-mono-num text-[14px] font-bold text-[#1E293B] whitespace-nowrap">
-            {state.staff.length} Staff
+            {totalStaffCount} Staff
           </span>
         </div>
         <div className="px-4 py-2.5 flex items-center justify-between gap-2">
@@ -300,7 +371,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
       <div className="hidden lg:grid grid-cols-4 gap-4">
         <div className="bg-white rounded-[14px] border border-[#E2E8F0] p-4">
           <p className="text-xs text-[#64748B]">Staff</p>
-          <p className="font-mono-num text-xl font-bold text-[#1E293B] mt-1">{state.staff.length}</p>
+          <p className="font-mono-num text-xl font-bold text-[#1E293B] mt-1">{totalStaffCount}</p>
         </div>
         <div className="bg-white rounded-[14px] border border-[#E2E8F0] p-4">
           <p className="text-xs text-[#64748B]">Paid</p>
@@ -366,9 +437,13 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 lg:gap-4">
           {summaries.map((s) => {
             const isDaily = s.staff.employmentType === 'daily_wage';
-            const isPresentOnSelectedDate = state.staffAttendance.some(
-              (a) => a.staffId === s.staff.id && a.attendanceDate === selectedDate && a.present,
-            );
+            const isPresentOnSelectedDate =
+              'presentOnDate' in s
+                ? Boolean((s as StaffSummary & { presentOnDate?: boolean }).presentOnDate)
+                : state.staffAttendance.some(
+                    (a) =>
+                      a.staffId === s.staff.id && a.attendanceDate === selectedDate && a.present,
+                  );
             const balanceDue = isDaily ? s.outstandingAmount : s.remainingCurrentMonth;
 
             return (
@@ -476,6 +551,8 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
         </div>
       )}
 
+      <PaginationBar pagination={staffPagination} onPageChange={setPage} />
+
       {/* Recent Staff Payments */}
       <div>
         <div className="flex items-center justify-between px-0.5 mb-2 lg:hidden">
@@ -496,14 +573,13 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
               onReset={reset}
             />
           </div>
-          {state.staffPayments.length === 0 ? (
+          {pagedStaffPayments.length === 0 ? (
             <p className="p-6 text-center text-xs text-[#64748B]">No staff payments yet.</p>
           ) : (
             <>
               {/* Mobile Grouped List */}
               <div className="md:hidden divide-y divide-[#F1F5F9]">
-                {state.staffPayments.slice(0, 12).map((p) => {
-                  const member = state.staff.find((m) => m.id === p.staffId);
+                {pagedStaffPayments.map((p) => {
                   return (
                     <div key={p.id} className="px-3.5 py-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
@@ -513,7 +589,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
                         />
                         <div className="min-w-0">
                           <p className="text-[14px] font-semibold text-[#1E293B] truncate">
-                            {member?.name || 'Staff'}
+                            {p.staffName}
                           </p>
                           <p className="text-[11px] text-[#64748B] truncate mt-0.5 tabular-nums">
                             {formatDisplayDate(p.paymentDate, state.settings.dateFormat)}
@@ -541,8 +617,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#F1F5F9] text-sm">
-                    {state.staffPayments.slice(0, 12).map((p) => {
-                      const member = state.staff.find((m) => m.id === p.staffId);
+                    {pagedStaffPayments.map((p) => {
                       return (
                         <tr key={p.id} className="hover:bg-[#F8FAFC]">
                           {isVisible('date') && (
@@ -552,7 +627,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
                           )}
                           {isVisible('staff') && (
                             <td className="py-3 px-4 font-semibold text-[#1E293B]">
-                              {member?.name || 'Staff'}
+                              {p.staffName}
                             </td>
                           )}
                           {isVisible('note') && (
@@ -583,6 +658,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({ onOpenAccommodationExpense
             </>
           )}
         </div>
+        <PaginationBar pagination={paymentsPagination} onPageChange={setPaymentsPage} className="mt-2.5" />
       </div>
 
       {/* Staff Details & Payment History Sheet */}

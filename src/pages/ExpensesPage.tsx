@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, Edit3, Plus, Search, Trash2, Wallet } from 'lucide-react';
 import { AccountChannelBadge } from '../components/BrandIcons';
 import {
@@ -7,6 +7,7 @@ import {
   type ColumnDef,
 } from '../components/ColumnVisibilityMenu';
 import { Modal } from '../components/Modal';
+import { PaginationBar } from '../components/PaginationBar';
 import { useStore } from '../context/StoreContext';
 import type {
   DateFilterPreset,
@@ -15,6 +16,7 @@ import type {
   ExpenseMainCategory,
 } from '../types/domain';
 import { MAIN_CATEGORY_META } from '../types/domain';
+import { type PaginationMeta, useCachedApi } from '../utils/apiCache';
 import {
   formatDisplayDate,
   formatPKR,
@@ -49,25 +51,43 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
   onOpenAddExpense,
   onEditExpense,
 }) => {
-  const { state, deleteExpense } = useStore();
+  const { state, apiConfigured, dataVersion, deleteExpense } = useStore();
   const [scope, setScope] = useState<'all' | ExpenseClassification>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | ExpenseMainCategory>('all');
   const [preset, setPreset] = useState<DateFilterPreset>('month');
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPage(1);
+  }, [scope, categoryFilter, preset, search]);
 
   const { visibleMap, isVisible, toggle, reset } = useColumnVisibility(
     'expenses',
     EXPENSE_COLUMNS,
   );
 
+  const expUrl = `/api/expenses?page=${page}&limit=10&preset=${encodeURIComponent(preset)}&scope=${encodeURIComponent(scope)}&category=${encodeURIComponent(categoryFilter)}&search=${encodeURIComponent(search)}&referenceDate=${encodeURIComponent(state.settings.referenceDate)}`;
+  const { data: apiExp } = useCachedApi<{
+    configured?: boolean;
+    items: Expense[];
+    pagination: PaginationMeta;
+    summary: {
+      business: number;
+      personal: number;
+      all: number;
+      byCategory: Record<ExpenseMainCategory, number>;
+    };
+  }>(expUrl, dataVersion, apiConfigured);
+
   const range = useMemo(
     () => getDateRangeForPreset(preset, state.settings.referenceDate),
     [preset, state.settings.referenceDate],
   );
 
-  const filteredExpenses = useMemo(() => {
+  const localFilteredExpenses = useMemo(() => {
     const q = search.trim().toLowerCase();
     return state.expenses
       .filter((e) => {
@@ -87,24 +107,46 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
       .sort((a, b) => b.expenseDate.localeCompare(a.expenseDate));
   }, [state.expenses, range, scope, categoryFilter, search]);
 
+  const pagination: PaginationMeta = useMemo(() => {
+    if (apiExp?.pagination) return apiExp.pagination;
+    const total = localFilteredExpenses.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(page, totalPages), limit: 10, total, totalPages };
+  }, [apiExp, localFilteredExpenses.length, page]);
+
+  const filteredExpenses = useMemo(() => {
+    if (apiExp?.items) return apiExp.items;
+    const start = (pagination.page - 1) * 10;
+    return localFilteredExpenses.slice(start, start + 10);
+  }, [apiExp, localFilteredExpenses, pagination.page]);
+
   const totals = useMemo(() => {
+    if (apiExp?.summary) {
+      return {
+        business: apiExp.summary.business,
+        personal: apiExp.summary.personal,
+        all: apiExp.summary.all,
+      };
+    }
     const business = sumMoney(
-      filteredExpenses.filter((e) => e.classification === 'business').map((e) => e.amount),
+      localFilteredExpenses.filter((e) => e.classification === 'business').map((e) => e.amount),
     );
     const personal = sumMoney(
-      filteredExpenses.filter((e) => e.classification === 'personal').map((e) => e.amount),
+      localFilteredExpenses.filter((e) => e.classification === 'personal').map((e) => e.amount),
     );
     return { business, personal, all: business + personal };
-  }, [filteredExpenses]);
+  }, [apiExp, localFilteredExpenses]);
 
   const categoryTotals = useMemo(() => {
     const cats: ExpenseMainCategory[] = ['raw_materials', 'shop', 'staff', 'home', 'personal'];
     return cats.map((cat) => ({
       cat,
       meta: MAIN_CATEGORY_META[cat],
-      amount: sumMoney(filteredExpenses.filter((e) => e.mainCategory === cat).map((e) => e.amount)),
+      amount:
+        apiExp?.summary.byCategory?.[cat] ??
+        sumMoney(localFilteredExpenses.filter((e) => e.mainCategory === cat).map((e) => e.amount)),
     }));
-  }, [filteredExpenses]);
+  }, [apiExp, localFilteredExpenses]);
 
   const shortCatLabel = (cat: ExpenseMainCategory) => {
     if (cat === 'raw_materials') return 'Raw Materials';
@@ -545,6 +587,8 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
           </div>
         </>
       )}
+
+      <PaginationBar pagination={pagination} onPageChange={setPage} />
 
       {/* Delete Confirmation Modal */}
       <Modal

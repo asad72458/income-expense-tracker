@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   CalendarPlus,
@@ -19,9 +19,12 @@ import {
   useColumnVisibility,
   type ColumnDef,
 } from '../components/ColumnVisibilityMenu';
+import { PaginationBar } from '../components/PaginationBar';
 import { useStore } from '../context/StoreContext';
 import type { Customer } from '../types/domain';
+import { type PaginationMeta, useCachedApi } from '../utils/apiCache';
 import {
+  type CustomerSummary,
   computeBookingFinancials,
   computeCustomerLedger,
   formatDisplayDate,
@@ -64,10 +67,31 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   onCreateBookingForCustomer,
   onRecordPayment,
 }) => {
-  const { state, deleteCustomer, showToast } = useStore();
+  const { state, apiConfigured, dataVersion, deleteCustomer, showToast } = useStore();
   const [search, setSearch] = useState('');
   const [onlyOutstanding, setOnlyOutstanding] = useState(false);
+  const [page, setPage] = useState(1);
   const cols = useColumnVisibility('customer_ledger', LEDGER_COLUMNS);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search, onlyOutstanding]);
+
+  const customersUrl = `/api/customers?page=${page}&limit=10&search=${encodeURIComponent(search)}&onlyOutstanding=${onlyOutstanding}`;
+  const { data: apiCustomers } = useCachedApi<{
+    configured?: boolean;
+    items: Array<Omit<CustomerSummary, 'ledger'>>;
+    pagination: PaginationMeta;
+    counts: { total: number; unpaid: number };
+  }>(customersUrl, dataVersion, apiConfigured && !selectedCustomerId);
+
+  const detailUrl = selectedCustomerId
+    ? `/api/customers?id=${encodeURIComponent(selectedCustomerId)}`
+    : null;
+  const { data: apiCustomerDetail } = useCachedApi<{
+    configured?: boolean;
+    summary: CustomerSummary;
+  }>(detailUrl, dataVersion, apiConfigured && Boolean(selectedCustomerId));
 
   const allSummaries = useMemo(
     () =>
@@ -78,11 +102,11 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   );
 
   const unpaidCount = useMemo(
-    () => allSummaries.filter((s) => s.outstandingBalance > 0).length,
-    [allSummaries],
+    () => apiCustomers?.counts.unpaid ?? allSummaries.filter((s) => s.outstandingBalance > 0).length,
+    [apiCustomers, allSummaries],
   );
 
-  const customerSummaries = useMemo(() => {
+  const localFilteredSummaries = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allSummaries
       .filter((s) => {
@@ -97,12 +121,26 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
       .sort((a, b) => b.outstandingBalance - a.outstandingBalance);
   }, [allSummaries, search, onlyOutstanding]);
 
+  const pagination: PaginationMeta = useMemo(() => {
+    if (apiCustomers?.pagination) return apiCustomers.pagination;
+    const total = localFilteredSummaries.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(page, totalPages), limit: 10, total, totalPages };
+  }, [apiCustomers, localFilteredSummaries.length, page]);
+
+  const customerSummaries = useMemo(() => {
+    if (apiCustomers?.items) return apiCustomers.items;
+    const start = (pagination.page - 1) * 10;
+    return localFilteredSummaries.slice(start, start + 10);
+  }, [apiCustomers, localFilteredSummaries, pagination.page]);
+
   const activeSummary = useMemo(() => {
     if (!selectedCustomerId) return null;
+    if (apiCustomerDetail?.summary) return apiCustomerDetail.summary;
     const customer = state.customers.find((c) => c.id === selectedCustomerId);
     if (!customer) return null;
     return computeCustomerLedger(customer, state.bookings, state.bookingPayments);
-  }, [selectedCustomerId, state.customers, state.bookings, state.bookingPayments]);
+  }, [selectedCustomerId, apiCustomerDetail, state.customers, state.bookings, state.bookingPayments]);
 
   const getOldestUnpaidBookingId = (customerId: string): string | undefined => {
     const unpaid = state.bookings
@@ -625,6 +663,8 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
           </div>
         </>
       )}
+
+      <PaginationBar pagination={pagination} onPageChange={setPage} />
     </div>
   );
 };

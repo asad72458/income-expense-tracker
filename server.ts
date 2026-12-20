@@ -3,8 +3,15 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import bookingsHandler from './api/bookings.ts';
+import customersHandler from './api/customers.ts';
+import dashboardHandler from './api/dashboard.ts';
+import expensesHandler from './api/expenses.ts';
 import healthHandler from './api/health.ts';
-import stateHandler from './api/state.ts';
+import reportsHandler from './api/reports.ts';
+import salesHandler from './api/sales.ts';
+import settingsHandler from './api/settings.ts';
+import staffHandler from './api/staff.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,8 +43,29 @@ async function startServer() {
   app.all('/api/health', (req, res) => {
     void healthHandler(req, res);
   });
-  app.all('/api/state', (req, res) => {
-    void stateHandler(req, res);
+  app.all('/api/dashboard', (req, res) => {
+    void dashboardHandler(req, res);
+  });
+  app.all('/api/bookings', (req, res) => {
+    void bookingsHandler(req, res);
+  });
+  app.all('/api/customers', (req, res) => {
+    void customersHandler(req, res);
+  });
+  app.all('/api/sales', (req, res) => {
+    void salesHandler(req, res);
+  });
+  app.all('/api/expenses', (req, res) => {
+    void expensesHandler(req, res);
+  });
+  app.all('/api/staff', (req, res) => {
+    void staffHandler(req, res);
+  });
+  app.all('/api/reports', (req, res) => {
+    void reportsHandler(req, res);
+  });
+  app.all('/api/settings', (req, res) => {
+    void settingsHandler(req, res);
   });
 
   if (!isProd) {

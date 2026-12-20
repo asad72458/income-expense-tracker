@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -16,9 +16,15 @@ import {
   useColumnVisibility,
   type ColumnDef,
 } from '../components/ColumnVisibilityMenu';
+import { PaginationBar } from '../components/PaginationBar';
 import { useStore } from '../context/StoreContext';
-import type { DateFilterPreset } from '../types/domain';
+import type { DailySale, DateFilterPreset } from '../types/domain';
+import { type PaginationMeta, useCachedApi } from '../utils/apiCache';
 import {
+  type AccountBalanceRow,
+  type CustomerSummary,
+  type FinancialMetrics,
+  type SalesChartPoint,
   buildMonthlyTrendSeries,
   computeAccountBalances,
   computeCustomerLedger,
@@ -65,28 +71,53 @@ const PERIOD_CHIPS: Array<{ id: DateFilterPreset; label: string }> = [
 ];
 
 export const ReportsPage: React.FC<ReportsPageProps> = ({ onOpenCustomerLedger }) => {
-  const { state, showToast } = useStore();
+  const { state, apiConfigured, dataVersion, showToast } = useStore();
   const [activeTab, setActiveTab] = useState<ReportTab>('profit');
   const [preset, setPreset] = useState<DateFilterPreset>('month');
   const [customStart, setCustomStart] = useState(state.settings.referenceDate.slice(0, 8) + '01');
   const [customEnd, setCustomEnd] = useState(state.settings.referenceDate);
+  const [salesPage, setSalesPage] = useState(1);
+  const [receivablesPage, setReceivablesPage] = useState(1);
+
+  useEffect(() => {
+    setSalesPage(1);
+    setReceivablesPage(1);
+  }, [preset, customStart, customEnd]);
 
   const salesCols = useColumnVisibility('report_sales', REPORT_SALES_COLUMNS);
   const recCols = useColumnVisibility('report_receivables', REPORT_RECEIVABLES_COLUMNS);
+
+  const reportsUrl = `/api/reports?preset=${encodeURIComponent(preset)}&start=${encodeURIComponent(customStart)}&end=${encodeURIComponent(customEnd)}&salesPage=${salesPage}&receivablesPage=${receivablesPage}&referenceDate=${encodeURIComponent(state.settings.referenceDate)}`;
+  const { data: apiReports } = useCachedApi<{
+    configured?: boolean;
+    metrics: FinancialMetrics;
+    accountBalances: AccountBalanceRow[];
+    monthlySeries: SalesChartPoint[];
+    sales: DailySale[];
+    salesPagination: PaginationMeta;
+    receivables: Array<Omit<CustomerSummary, 'ledger' | 'activeBookings' | 'lastBookingDate'>>;
+    receivablesPagination: PaginationMeta;
+  }>(reportsUrl, dataVersion, apiConfigured);
 
   const range = useMemo(
     () => getDateRangeForPreset(preset, state.settings.referenceDate, customStart, customEnd),
     [preset, state.settings.referenceDate, customStart, customEnd],
   );
 
-  const metrics = useMemo(() => computeFinancialMetrics(state, range), [state, range]);
-  const accountBalances = useMemo(() => computeAccountBalances(state, range), [state, range]);
+  const metrics = useMemo(
+    () => apiReports?.metrics ?? computeFinancialMetrics(state, range),
+    [apiReports, state, range],
+  );
+  const accountBalances = useMemo(
+    () => apiReports?.accountBalances ?? computeAccountBalances(state, range),
+    [apiReports, state, range],
+  );
   const monthlySeries = useMemo(
-    () => buildMonthlyTrendSeries(state, state.settings.referenceDate),
-    [state],
+    () => apiReports?.monthlySeries ?? buildMonthlyTrendSeries(state, state.settings.referenceDate),
+    [apiReports, state],
   );
 
-  const filteredReportSales = useMemo(() => {
+  const localReportSales = useMemo(() => {
     return state.dailySales
       .filter(
         (s) =>
@@ -95,12 +126,38 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onOpenCustomerLedger }
       .sort((a, b) => b.saleDate.localeCompare(a.saleDate));
   }, [state.dailySales, range]);
 
-  const receivablesList = useMemo(() => {
+  const salesPagination: PaginationMeta = useMemo(() => {
+    if (apiReports?.salesPagination) return apiReports.salesPagination;
+    const total = localReportSales.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(salesPage, totalPages), limit: 10, total, totalPages };
+  }, [apiReports, localReportSales.length, salesPage]);
+
+  const filteredReportSales = useMemo(() => {
+    if (apiReports?.sales) return apiReports.sales;
+    const start = (salesPagination.page - 1) * 10;
+    return localReportSales.slice(start, start + 10);
+  }, [apiReports, localReportSales, salesPagination.page]);
+
+  const localReceivables = useMemo(() => {
     return state.customers
       .map((c) => computeCustomerLedger(c, state.bookings, state.bookingPayments))
       .filter((s) => s.outstandingBalance > 0)
       .sort((a, b) => b.outstandingBalance - a.outstandingBalance);
   }, [state.customers, state.bookings, state.bookingPayments]);
+
+  const receivablesPagination: PaginationMeta = useMemo(() => {
+    if (apiReports?.receivablesPagination) return apiReports.receivablesPagination;
+    const total = localReceivables.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(receivablesPage, totalPages), limit: 10, total, totalPages };
+  }, [apiReports, localReceivables.length, receivablesPage]);
+
+  const receivablesList = useMemo(() => {
+    if (apiReports?.receivables) return apiReports.receivables;
+    const start = (receivablesPagination.page - 1) * 10;
+    return localReceivables.slice(start, start + 10);
+  }, [apiReports, localReceivables, receivablesPagination.page]);
 
   const handleExportCsv = () => {
     const rows: string[][] = [
@@ -851,6 +908,12 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onOpenCustomerLedger }
             </>
           )}
         </div>
+      )}
+      {activeTab === 'receivables' && (
+        <PaginationBar pagination={receivablesPagination} onPageChange={setReceivablesPage} />
+      )}
+      {activeTab === 'sales' && (
+        <PaginationBar pagination={salesPagination} onPageChange={setSalesPage} />
       )}
     </div>
   );

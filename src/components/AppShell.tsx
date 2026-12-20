@@ -23,7 +23,9 @@ import {
 import { Modal } from './Modal';
 import { useStore } from '../context/StoreContext';
 import type { NavSection } from '../types/domain';
+import { useCachedApi } from '../utils/apiCache';
 import {
+  type BookingAlertItem,
   computeBookingAlerts,
   computeFinancialMetrics,
   formatBookingOrderLabel,
@@ -79,7 +81,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   onQuickAddCustomer,
   children,
 }) => {
-  const { state, toast, clearToast } = useStore();
+  const { state, apiConfigured, dataVersion, toast, clearToast } = useStore();
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
   const [mobileQuickOpen, setMobileQuickOpen] = useState(false);
@@ -90,23 +92,33 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
 
-  const todayMetrics = useMemo(
-    () =>
-      computeFinancialMetrics(state, {
-        start: state.settings.referenceDate,
-        end: state.settings.referenceDate,
-      }),
-    [state],
-  );
+  const shellDashUrl = `/api/dashboard?preset=today&expensePeriod=month&referenceDate=${encodeURIComponent(state.settings.referenceDate)}`;
+  const { data: shellDash } = useCachedApi<{
+    configured?: boolean;
+    todayProfit?: number;
+    alerts?: BookingAlertItem[];
+  }>(shellDashUrl, dataVersion, apiConfigured);
+
+  const todayMetrics = useMemo(() => {
+    const local = computeFinancialMetrics(state, {
+      start: state.settings.referenceDate,
+      end: state.settings.referenceDate,
+    });
+    if (shellDash && typeof shellDash.todayProfit === 'number') {
+      return { ...local, businessOperatingProfit: shellDash.todayProfit };
+    }
+    return local;
+  }, [state, shellDash]);
 
   const alerts = useMemo(
     () =>
+      shellDash?.alerts ??
       computeBookingAlerts(
         state.bookings,
         state.bookingPayments,
         state.settings.referenceDate,
       ).slice(0, 10),
-    [state.bookings, state.bookingPayments, state.settings.referenceDate],
+    [shellDash, state.bookings, state.bookingPayments, state.settings.referenceDate],
   );
 
   const alertDotColor = (severity: 'urgent' | 'warning' | 'info') => {

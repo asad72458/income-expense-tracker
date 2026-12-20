@@ -13,7 +13,7 @@ import {
 } from '../utils/finance';
 
 export const SettingsPage: React.FC = () => {
-  const { state, updateSettings, resetAllData, importBackupJson, showToast } = useStore();
+  const { state, updateSettings, resetAllData, importBackupJson, exportBackupData, showToast } = useStore();
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
 
@@ -124,8 +124,9 @@ export const SettingsPage: React.FC = () => {
     });
   };
 
-  const handleDownloadBackup = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+  const handleDownloadBackup = async () => {
+    const data = await exportBackupData();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

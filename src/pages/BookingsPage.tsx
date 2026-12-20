@@ -19,9 +19,12 @@ import {
   type ColumnDef,
 } from '../components/ColumnVisibilityMenu';
 import { Modal } from '../components/Modal';
+import { PaginationBar } from '../components/PaginationBar';
 import { useStore } from '../context/StoreContext';
-import type { Booking, BookingDisplayStatus } from '../types/domain';
+import type { Booking, BookingDisplayStatus, BookingPayment } from '../types/domain';
+import { type PaginationMeta, useCachedApi } from '../utils/apiCache';
 import {
+  type BookingFinancials,
   computeBookingFinancials,
   formatBookingOrderLabel,
   formatDisplayDate,
@@ -76,16 +79,21 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
   onRecordPayment,
   highlightedBookingId,
 }) => {
-  const { state, markBookingCompleted, cancelBooking } = useStore();
+  const { state, apiConfigured, dataVersion, markBookingCompleted, cancelBooking } = useStore();
   const [search, setSearch] = useState('');
   const [period, setPeriod] = useState<CalendarPeriod>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | BookingDisplayStatus>('all');
   const [customStart, setCustomStart] = useState(state.settings.referenceDate);
   const [customEnd, setCustomEnd] = useState(shiftDate(state.settings.referenceDate, 30));
+  const [page, setPage] = useState(1);
   const [historyBookingId, setHistoryBookingId] = useState<string | null>(
     highlightedBookingId || null,
   );
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search, period, statusFilter, customStart, customEnd]);
 
   useEffect(() => {
     if (highlightedBookingId) {
@@ -96,7 +104,31 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
   const cols = useColumnVisibility('bookings', BOOKING_COLUMNS);
   const refDate = state.settings.referenceDate;
 
-  const filteredBookings = useMemo(() => {
+  const bookingsUrl = `/api/bookings?page=${page}&limit=10&period=${encodeURIComponent(period)}&status=${encodeURIComponent(statusFilter)}&search=${encodeURIComponent(search)}&start=${encodeURIComponent(customStart)}&end=${encodeURIComponent(customEnd)}&referenceDate=${encodeURIComponent(refDate)}`;
+  const { data: apiBookings } = useCachedApi<{
+    configured?: boolean;
+    items: Array<{ booking: Booking; financials: BookingFinancials }>;
+    pagination: PaginationMeta;
+    summary: {
+      totalOrders: number;
+      totalDeghs: number;
+      totalVal: number;
+      totalReceived: number;
+      totalDue: number;
+    };
+  }>(bookingsUrl, dataVersion, apiConfigured);
+
+  const detailUrl = historyBookingId
+    ? `/api/bookings?id=${encodeURIComponent(historyBookingId)}`
+    : null;
+  const { data: apiBookingDetail } = useCachedApi<{
+    configured?: boolean;
+    booking: Booking;
+    financials: BookingFinancials;
+    payments: BookingPayment[];
+  }>(detailUrl, dataVersion, apiConfigured && Boolean(historyBookingId));
+
+  const localFilteredBookings = useMemo(() => {
     const q = search.trim().toLowerCase();
     const weekEnd = shiftDate(refDate, 7);
     const monthPrefix = refDate.slice(0, 7);
@@ -139,8 +171,35 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
     customEnd,
   ]);
 
+  const pagination: PaginationMeta = useMemo(() => {
+    if (apiBookings?.pagination) return apiBookings.pagination;
+    const total = localFilteredBookings.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(page, totalPages), limit: 10, total, totalPages };
+  }, [apiBookings, localFilteredBookings.length, page]);
+
+  const apiFinancialsMap = useMemo(() => {
+    const map = new Map<string, BookingFinancials>();
+    if (apiBookings?.items) {
+      for (const item of apiBookings.items) {
+        map.set(item.booking.id, item.financials);
+      }
+    }
+    return map;
+  }, [apiBookings]);
+
+  const filteredBookings = useMemo(() => {
+    if (apiBookings?.items) return apiBookings.items.map((x) => x.booking);
+    const start = (pagination.page - 1) * 10;
+    return localFilteredBookings.slice(start, start + 10);
+  }, [apiBookings, localFilteredBookings, pagination.page]);
+
+  const getBookingFin = (b: Booking) =>
+    apiFinancialsMap.get(b.id) ?? computeBookingFinancials(b, state.bookingPayments);
+
   const summary = useMemo(() => {
-    const active = filteredBookings.filter((b) => b.fulfilmentStatus !== 'cancelled');
+    if (apiBookings?.summary) return apiBookings.summary;
+    const active = localFilteredBookings.filter((b) => b.fulfilmentStatus !== 'cancelled');
     const totalVal = sumMoney(active.map((b) => b.totalAmount));
     const totalReceived = sumMoney(
       active.map((b) => computeBookingFinancials(b, state.bookingPayments).totalPaid),
@@ -149,15 +208,21 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
       active.map((b) => computeBookingFinancials(b, state.bookingPayments).remainingAmount),
     );
     const totalDeghs = active.reduce((acc, b) => acc + b.deghQuantity, 0);
-    return { totalVal, totalReceived, totalDue, totalDeghs };
-  }, [filteredBookings, state.bookingPayments]);
+    return { totalOrders: localFilteredBookings.length, totalVal, totalReceived, totalDue, totalDeghs };
+  }, [apiBookings, localFilteredBookings, state.bookingPayments]);
 
-  const historyBooking = state.bookings.find((b) => b.id === historyBookingId) || null;
-  const historyPayments = historyBooking
-    ? state.bookingPayments
-        .filter((p) => p.bookingId === historyBooking.id)
-        .sort((a, b) => a.paymentDate.localeCompare(b.paymentDate))
-    : [];
+  const historyBooking =
+    apiBookingDetail?.booking ||
+    filteredBookings.find((b) => b.id === historyBookingId) ||
+    state.bookings.find((b) => b.id === historyBookingId) ||
+    null;
+  const historyPayments =
+    apiBookingDetail?.payments ||
+    (historyBooking
+      ? state.bookingPayments
+          .filter((p) => p.bookingId === historyBooking.id)
+          .sort((a, b) => a.paymentDate.localeCompare(b.paymentDate))
+      : []);
 
   const statusPlainColor = (status: BookingDisplayStatus) => {
     switch (status) {
@@ -203,7 +268,7 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
         <div className="px-4 py-2.5 flex items-center justify-between gap-2">
           <span className="text-[12px] font-medium text-[#64748B]">Orders</span>
           <span className="font-mono-num text-[14px] font-bold text-[#1E293B] whitespace-nowrap">
-            {filteredBookings.length} · {summary.totalDeghs} Deghs
+            {summary.totalOrders} · {summary.totalDeghs} Deghs
           </span>
         </div>
         <div className="px-4 py-2.5 flex items-center justify-between gap-2">
@@ -225,7 +290,7 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
         <div className="bg-white rounded-[14px] border border-[#E2E8F0] p-4">
           <p className="text-xs text-[#64748B]">Orders</p>
           <p className="font-mono-num text-xl font-bold text-[#1E293B] mt-1">
-            {filteredBookings.length}
+            {summary.totalOrders}
           </p>
           <p className="text-[11px] text-[#64748B] mt-0.5">{summary.totalDeghs} Deghs</p>
         </div>
@@ -431,7 +496,7 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
                 </thead>
                 <tbody className="divide-y divide-[#F1F5F9] text-sm">
                   {filteredBookings.map((b) => {
-                    const fin = computeBookingFinancials(b, state.bookingPayments);
+                    const fin = getBookingFin(b);
                     return (
                       <tr key={b.id} className="hover:bg-[#F8FAFC] transition-colors">
                         {cols.isVisible('order') && (
@@ -554,7 +619,7 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
           {/* Mobile Flat Cards */}
           <div className="md:hidden space-y-2.5">
             {filteredBookings.map((b) => {
-              const fin = computeBookingFinancials(b, state.bookingPayments);
+              const fin = getBookingFin(b);
               const showPayment = b.fulfilmentStatus !== 'cancelled' && fin.remainingAmount > 0;
               const showDone = b.fulfilmentStatus === 'upcoming';
               return (
@@ -653,6 +718,8 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
         </>
       )}
 
+      <PaginationBar pagination={pagination} onPageChange={setPage} />
+
       {/* Booking Details & Payment History Sheet */}
       <Modal
         open={Boolean(historyBooking)}
@@ -666,7 +733,9 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
       >
         {historyBooking &&
           (() => {
-            const fin = computeBookingFinancials(historyBooking, state.bookingPayments);
+            const fin =
+              apiBookingDetail?.financials ||
+              computeBookingFinancials(historyBooking, historyPayments);
             return (
               <div className="space-y-4">
                 {/* Summary Balance Card */}

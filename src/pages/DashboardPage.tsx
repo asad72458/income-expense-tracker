@@ -26,8 +26,20 @@ import {
 } from 'recharts';
 import { AccountChannelBadge } from '../components/BrandIcons';
 import { useStore } from '../context/StoreContext';
-import type { DateFilterPreset, NavSection } from '../types/domain';
+import type {
+  AuditLog,
+  Booking,
+  BookingPayment,
+  DateFilterPreset,
+  Expense,
+  NavSection,
+} from '../types/domain';
+import { useCachedApi } from '../utils/apiCache';
 import {
+  type AccountBalanceRow,
+  type BookingFinancials,
+  type FinancialMetrics,
+  type SalesChartPoint,
   buildMonthlyTrendSeries,
   buildWeeklySalesSeries,
   computeAccountBalances,
@@ -41,6 +53,22 @@ import {
   getDateRangeForPreset,
   normalizeMoneyChannel,
 } from '../utils/finance';
+
+interface DashboardApiResponse {
+  configured?: boolean;
+  metrics: FinancialMetrics;
+  expenseMetrics: {
+    totalExpenses: number;
+    expensesByCategory: FinancialMetrics['expensesByCategory'];
+  };
+  accountBalances: AccountBalanceRow[];
+  weeklySeries: SalesChartPoint[];
+  monthlySeries: SalesChartPoint[];
+  upcomingBookings: Array<{ booking: Booking; financials: BookingFinancials }>;
+  recentPayments: Array<BookingPayment & { customerName: string }>;
+  recentExpenses: Expense[];
+  recentActivities: AuditLog[];
+}
 
 interface DashboardPageProps {
   onNavigate: (section: NavSection) => void;
@@ -83,7 +111,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   onOpenAddCustomer,
   onOpenRecordPayment,
 }) => {
-  const { state } = useStore();
+  const { state, apiConfigured, dataVersion } = useStore();
   const isDesktop = useIsDesktop();
   const [datePreset, setDatePreset] = useState<DateFilterPreset>('today');
   const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
@@ -105,60 +133,78 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [periodMenuOpen]);
 
+  const dashboardUrl = `/api/dashboard?preset=${encodeURIComponent(datePreset)}&expensePeriod=${encodeURIComponent(expensePeriod)}&referenceDate=${encodeURIComponent(state.settings.referenceDate)}`;
+  const { data: apiDash } = useCachedApi<DashboardApiResponse>(
+    dashboardUrl,
+    dataVersion,
+    apiConfigured,
+  );
+
   const activeRange = useMemo(
     () => getDateRangeForPreset(datePreset, state.settings.referenceDate),
     [datePreset, state.settings.referenceDate],
   );
 
   const metrics = useMemo(
-    () => computeFinancialMetrics(state, activeRange),
-    [state, activeRange],
+    () => apiDash?.metrics ?? computeFinancialMetrics(state, activeRange),
+    [apiDash, state, activeRange],
   );
 
   const accountBalances = useMemo(
-    () => computeAccountBalances(state, activeRange),
-    [state, activeRange],
+    () => apiDash?.accountBalances ?? computeAccountBalances(state, activeRange),
+    [apiDash, state, activeRange],
   );
 
   const expenseMetrics = useMemo(() => {
+    if (apiDash?.expenseMetrics) return apiDash.expenseMetrics;
     const r = getDateRangeForPreset(
       expensePeriod === 'today' ? 'today' : 'month',
       state.settings.referenceDate,
     );
     return computeFinancialMetrics(state, r);
-  }, [state, expensePeriod]);
+  }, [apiDash, state, expensePeriod]);
 
   const weeklySeries = useMemo(
-    () => buildWeeklySalesSeries(state, state.settings.referenceDate),
-    [state],
+    () => apiDash?.weeklySeries ?? buildWeeklySalesSeries(state, state.settings.referenceDate),
+    [apiDash, state],
   );
 
   const monthlySeries = useMemo(
-    () => buildMonthlyTrendSeries(state, state.settings.referenceDate),
-    [state],
+    () => apiDash?.monthlySeries ?? buildMonthlyTrendSeries(state, state.settings.referenceDate),
+    [apiDash, state],
   );
 
   const activeChartData = chartMode === 'week' ? weeklySeries : monthlySeries;
   const activeChartKey = chartMode === 'profit' ? 'operatingProfit' : 'shopSales';
 
   const upcomingBookings = useMemo(() => {
+    if (apiDash?.upcomingBookings) {
+      return apiDash.upcomingBookings.map((x) => x.booking);
+    }
     return state.bookings
       .filter((b) => b.fulfilmentStatus === 'upcoming')
       .sort((a, b) => a.eventDate.localeCompare(b.eventDate))
       .slice(0, 3);
-  }, [state.bookings]);
+  }, [apiDash, state.bookings]);
 
   const recentPayments = useMemo(() => {
+    if (apiDash?.recentPayments) return apiDash.recentPayments;
     return [...state.bookingPayments]
       .sort((a, b) => b.paymentDate.localeCompare(a.paymentDate))
       .slice(0, 4);
-  }, [state.bookingPayments]);
+  }, [apiDash, state.bookingPayments]);
 
   const recentExpenses = useMemo(() => {
+    if (apiDash?.recentExpenses) return apiDash.recentExpenses;
     return [...state.expenses]
       .sort((a, b) => b.expenseDate.localeCompare(a.expenseDate))
       .slice(0, 4);
-  }, [state.expenses]);
+  }, [apiDash, state.expenses]);
+
+  const recentActivities = useMemo(
+    () => apiDash?.recentActivities ?? state.auditLogs.slice(0, 4),
+    [apiDash, state.auditLogs],
+  );
 
   const donutData = expenseMetrics.expensesByCategory.filter((c) => c.amount > 0);
 
@@ -693,10 +739,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
           <div className="bg-white rounded-[16px] border border-[#E2E8F0] divide-y divide-[#F1F5F9] overflow-hidden">
             {activityTab === 'activities' &&
-              (state.auditLogs.length === 0 ? (
+              (recentActivities.length === 0 ? (
                 <p className="text-xs text-[#64748B] py-5 text-center">No activity yet.</p>
               ) : (
-                state.auditLogs.slice(0, 4).map((log) => {
+                recentActivities.slice(0, 4).map((log) => {
                   const linkedBooking =
                     log.entityType === 'booking'
                       ? state.bookings.find((b) => b.id === log.entityId)
@@ -1264,10 +1310,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
           <div className="divide-y divide-[#F1F5F9] flex-1">
             {activityTab === 'activities' &&
-              (state.auditLogs.length === 0 ? (
+              (recentActivities.length === 0 ? (
                 <p className="text-xs text-[#64748B] py-4 text-center">No activity yet.</p>
               ) : (
-                state.auditLogs.slice(0, 3).map((log) => {
+                recentActivities.slice(0, 3).map((log) => {
                   const linkedBooking =
                     log.entityType === 'booking'
                       ? state.bookings.find((b) => b.id === log.entityId)

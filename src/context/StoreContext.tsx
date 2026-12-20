@@ -14,6 +14,7 @@ import type {
   StaffMember,
   StaffPayment,
 } from '../types/domain';
+import { apiRequest, invalidateApiCache } from '../utils/apiCache';
 import {
   derivePaymentStatus,
   formatBookingOrderLabel,
@@ -66,20 +67,6 @@ function loadLocalState(): AppState {
   }
 }
 
-async function persistToNeon(nextState: AppState): Promise<boolean> {
-  try {
-    const response = await fetch('/api/state', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(nextState),
-      keepalive: true,
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
 export interface AddBookingInput {
   customerId?: string;
   customerName: string;
@@ -100,11 +87,14 @@ export interface AddBookingInput {
 
 export interface StoreContextValue {
   state: AppState;
+  apiConfigured: boolean;
+  dataVersion: number;
   toast: { message: string; type: 'success' | 'error' | 'info' } | null;
   clearToast: () => void;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   resetAllData: () => Promise<void>;
   importBackupJson: (jsonText: string) => { ok: boolean; error?: string };
+  exportBackupData: () => Promise<AppState>;
 
   // Customers
   addCustomer: (input: Omit<Customer, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Customer>;
@@ -191,21 +181,41 @@ const StoreContext = createContext<StoreContextValue | null>(null);
 
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<AppState>(() => loadLocalState());
+  const [apiConfigured, setApiConfigured] = useState(false);
+  const [dataVersion, setDataVersion] = useState(0);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(
     null,
   );
 
   const stateRef = useRef<AppState>(state);
   stateRef.current = state;
-
-  const neonConfiguredRef = useRef(false);
-  const hydratedRef = useRef(false);
-  const skipNextRemoteSaveRef = useRef(false);
-  const localMutationVersionRef = useRef(0);
-  const saveTimerRef = useRef<number | null>(null);
+  const apiConfiguredRef = useRef(false);
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
     setToast({ message, type });
+  };
+
+  const bumpCache = (prefix?: string) => {
+    invalidateApiCache(prefix);
+    setDataVersion((v) => v + 1);
+  };
+
+  /**
+   * Fire-and-forget background API sync with automatic cache revalidation
+   * and error notification if the backend call fails.
+   */
+  const syncInBackground = (
+    url: string,
+    options: RequestInit,
+    invalidatePrefix?: string,
+  ) => {
+    if (!apiConfiguredRef.current) return;
+    void apiRequest(url, options).then((res) => {
+      if (!res.ok) {
+        showToast(res.error || 'Background sync failed. Please refresh.', 'error');
+      }
+      bumpCache(invalidatePrefix);
+    });
   };
 
   useEffect(() => {
@@ -214,116 +224,43 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Hydrate workspace from Neon PostgreSQL (/api/state) when configured on server/Vercel
+  // Lightweight startup: check /api/settings to see if Neon Postgres is configured
   useEffect(() => {
     let cancelled = false;
-    const versionAtStart = localMutationVersionRef.current;
+    async function checkBackend() {
+      const res = await apiRequest<{ configured?: boolean; settings?: BusinessSettings }>(
+        '/api/settings',
+      );
+      if (cancelled || !res.ok || !res.data?.configured) return;
 
-    async function hydrateFromDatabase() {
-      try {
-        const res = await fetch('/api/state', {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          cache: 'no-store',
-        });
-        if (!res.ok || cancelled) return;
+      apiConfiguredRef.current = true;
+      setApiConfigured(true);
 
-        const payload = (await res.json()) as {
-          configured?: boolean;
-          data?: AppState | null;
-        };
-
-        if (cancelled) return;
-
-        if (payload.configured) {
-          neonConfiguredRef.current = true;
-          // Do not overwrite if user already mutated or reset workspace locally while GET was in-flight
-          if (localMutationVersionRef.current !== versionAtStart) {
-            return;
-          }
-          if (payload.data && payload.data.settings && Array.isArray(payload.data.bookings)) {
-            skipNextRemoteSaveRef.current = true;
-            setState(normalizeState(payload.data));
-          } else {
-            // First-time Neon initialization: start at clean zero state in PostgreSQL
-            const freshZeroState = createEmptyState();
-            skipNextRemoteSaveRef.current = true;
-            setState(freshZeroState);
-            void persistToNeon(freshZeroState);
-          }
-        }
-      } catch {
-        // Fallback silently to local browser storage when backend DB is unavailable
-      } finally {
-        if (!cancelled) {
-          hydratedRef.current = true;
-        }
+      if (res.data.settings) {
+        setState((prev) => ({
+          ...prev,
+          settings: {
+            ...res.data!.settings!,
+            referenceDate: getTodayLocalIsoDate(),
+          },
+        }));
       }
+      setDataVersion((v) => v + 1);
     }
-
-    void hydrateFromDatabase();
+    void checkBackend();
     return () => {
       cancelled = true;
     };
   }, []);
 
-  // Persist locally and sync changes to Neon PostgreSQL when configured
+  // Persist local optimistic cache to localStorage
   useEffect(() => {
     try {
       window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
     } catch {
-      // Ignore browser storage quota errors
+      // Ignore storage quota errors
     }
-
-    if (!hydratedRef.current || !neonConfiguredRef.current) return;
-    if (skipNextRemoteSaveRef.current) {
-      skipNextRemoteSaveRef.current = false;
-      return;
-    }
-
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-    }
-
-    saveTimerRef.current = window.setTimeout(() => {
-      saveTimerRef.current = null;
-      void persistToNeon(stateRef.current).then((ok) => {
-        if (!ok) {
-          setToast({
-            message: 'Cloud sync failed — saved locally. Check your connection.',
-            type: 'error',
-          });
-        }
-      });
-    }, 300);
-
-    return () => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-    };
   }, [state]);
-
-  // Flush any pending debounced cloud save before tab hide/unload
-  useEffect(() => {
-    const flushPendingSave = () => {
-      if (saveTimerRef.current !== null && neonConfiguredRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-        void persistToNeon(stateRef.current);
-      }
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') flushPendingSave();
-    };
-    window.addEventListener('pagehide', flushPendingSave);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      window.removeEventListener('pagehide', flushPendingSave);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, []);
 
   const appendAudit = (
     prev: AppState,
@@ -338,25 +275,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const resetAllData = async () => {
-    localMutationVersionRef.current += 1;
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-
     const empty = createEmptyState(stateRef.current.settings);
     stateRef.current = empty;
-    skipNextRemoteSaveRef.current = true;
-
-    try {
-      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(empty));
-    } catch {
-      // Ignore browser storage quota errors
-    }
-
     setState(empty);
-    await persistToNeon(empty);
+    invalidateApiCache();
+    if (apiConfiguredRef.current) {
+      const res = await apiRequest('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'reset' }),
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Failed to reset cloud database.', 'error');
+      }
+    }
+    setDataVersion((v) => v + 1);
     showToast('All data cleared. Everything is now reset to 0.', 'info');
+  };
+
+  const exportBackupData = async (): Promise<AppState> => {
+    if (apiConfiguredRef.current) {
+      const res = await apiRequest<{ configured?: boolean; data?: AppState }>(
+        '/api/settings?action=export',
+      );
+      if (res.ok && res.data?.data) {
+        return res.data.data;
+      }
+    }
+    return stateRef.current;
   };
 
   const importBackupJson = (jsonText: string): { ok: boolean; error?: string } => {
@@ -373,7 +318,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ) {
         return { ok: false, error: 'Invalid backup file structure.' };
       }
-      setState(normalizeState(parsed));
+      const normalized = normalizeState(parsed);
+      setState(normalized);
+      syncInBackground(
+        '/api/settings',
+        { method: 'POST', body: JSON.stringify({ action: 'import', state: normalized }) },
+      );
       showToast('Backup restored successfully.');
       return { ok: true };
     } catch {
@@ -394,6 +344,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updatedAt: now,
     };
 
+    // Instant optimistic update
     setState((prev) => ({
       ...prev,
       customers: [customer, ...prev.customers],
@@ -405,8 +356,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subtitle: `${customer.fullName}, ${customer.phone}`,
       }),
     }));
-
     showToast(`Customer "${customer.fullName}" added.`);
+
+    syncInBackground('/api/customers', {
+      method: 'POST',
+      body: JSON.stringify(customer),
+    });
     return customer;
   };
 
@@ -429,6 +384,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ),
     }));
     showToast('Customer profile updated.');
+
+    syncInBackground('/api/customers', {
+      method: 'PUT',
+      body: JSON.stringify({ id, ...input }),
+    });
   };
 
   const deleteCustomer: StoreContextValue['deleteCustomer'] = async (id) => {
@@ -439,6 +399,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         error: 'Cannot delete a customer with existing catering bookings or account history.',
       };
     }
+
+    if (apiConfiguredRef.current) {
+      const res = await apiRequest(`/api/customers?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.error || 'Could not delete customer.' };
+      }
+      bumpCache();
+    }
+
     setState((prev) => ({
       ...prev,
       customers: prev.customers.filter((c) => c.id !== id),
@@ -523,6 +494,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updatedAt: now,
     };
 
+    // Instant optimistic update
     setState((prev) => ({
       ...prev,
       customers: newCustomer ? [newCustomer, ...prev.customers] : prev.customers,
@@ -538,8 +510,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subtitle: `${orderLabel} · ${booking.customerName}`,
       }),
     }));
-
     showToast(`Booking created for ${booking.customerName}, ${formatPKR(booking.totalAmount)}.`);
+
+    syncInBackground('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        id: bookingId,
+        customerId,
+        initialPaymentId: initialPayment?.id,
+      }),
+    });
     return booking;
   };
 
@@ -547,45 +528,48 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const now = new Date().toISOString();
     const current = stateRef.current;
     const existing = current.bookings.find((b) => b.id === id);
-    if (!existing) return;
 
-    const merged: Booking = {
-      ...existing,
-      ...input,
-      orderTitle:
-        input.orderTitle !== undefined
-          ? input.orderTitle.trim().slice(0, 120) || undefined
-          : existing.orderTitle,
-      updatedAt: now,
-    };
-    const paymentsForBooking = current.bookingPayments.filter((p) => p.bookingId === id);
-    merged.paymentStatus = derivePaymentStatus(merged.totalAmount, paymentsForBooking);
+    if (existing) {
+      const merged: Booking = {
+        ...existing,
+        ...input,
+        orderTitle:
+          input.orderTitle !== undefined
+            ? input.orderTitle.trim().slice(0, 120) || undefined
+            : existing.orderTitle,
+        updatedAt: now,
+      };
+      const paymentsForBooking = current.bookingPayments.filter((p) => p.bookingId === id);
+      merged.paymentStatus = derivePaymentStatus(merged.totalAmount, paymentsForBooking);
 
-    setState((prev) => ({
-      ...prev,
-      bookings: prev.bookings.map((b) => (b.id === id ? merged : b)),
-      auditLogs: appendAudit(prev, {
-        entityType: 'booking',
-        entityId: id,
-        action: 'updated',
-        title: 'Booking Updated',
-        subtitle: `${formatBookingOrderLabel(merged)} · ${merged.customerName}`,
-      }),
-    }));
-
+      setState((prev) => ({
+        ...prev,
+        bookings: prev.bookings.map((b) => (b.id === id ? merged : b)),
+        auditLogs: appendAudit(prev, {
+          entityType: 'booking',
+          entityId: id,
+          action: 'updated',
+          title: 'Booking Updated',
+          subtitle: `${formatBookingOrderLabel(merged)} · ${merged.customerName}`,
+        }),
+      }));
+    }
     showToast('Booking details updated.');
+
+    syncInBackground('/api/bookings', {
+      method: 'PUT',
+      body: JSON.stringify({ id, ...input }),
+    });
   };
 
   const recordBookingPayment: StoreContextValue['recordBookingPayment'] = async (input) => {
     const current = stateRef.current;
     const booking = current.bookings.find((b) => b.id === input.bookingId);
-    if (!booking) throw new Error('Booking not found');
-
     const now = new Date().toISOString();
     const payment: BookingPayment = {
       id: generateId('bp'),
-      bookingId: booking.id,
-      customerId: booking.customerId,
+      bookingId: input.bookingId,
+      customerId: booking?.customerId || '',
       paymentDate: input.paymentDate,
       amount: input.amount,
       paymentMethod: input.paymentMethod,
@@ -593,29 +577,37 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: now,
     };
 
-    setState((prev) => {
-      const updatedPayments = [
-        payment,
-        ...prev.bookingPayments.filter((p) => p.bookingId === booking.id),
-      ];
-      const nextPaymentStatus = derivePaymentStatus(booking.totalAmount, updatedPayments);
-      return {
-        ...prev,
-        bookingPayments: [payment, ...prev.bookingPayments],
-        bookings: prev.bookings.map((b) =>
-          b.id === booking.id ? { ...b, paymentStatus: nextPaymentStatus, updatedAt: now } : b,
-        ),
-        auditLogs: appendAudit(prev, {
-          entityType: 'payment',
-          entityId: payment.id,
-          action: 'payment_recorded',
-          title: 'Payment Received',
-          subtitle: `${booking.customerName}, ${formatPKR(payment.amount)} ${payment.paymentMethod}`,
-        }),
-      };
-    });
+    if (booking) {
+      setState((prev) => {
+        const updatedPayments = [
+          payment,
+          ...prev.bookingPayments.filter((p) => p.bookingId === booking.id),
+        ];
+        const nextPaymentStatus = derivePaymentStatus(booking.totalAmount, updatedPayments);
+        return {
+          ...prev,
+          bookingPayments: [payment, ...prev.bookingPayments],
+          bookings: prev.bookings.map((b) =>
+            b.id === booking.id ? { ...b, paymentStatus: nextPaymentStatus, updatedAt: now } : b,
+          ),
+          auditLogs: appendAudit(prev, {
+            entityType: 'payment',
+            entityId: payment.id,
+            action: 'payment_recorded',
+            title: 'Payment Received',
+            subtitle: `${booking.customerName}, ${formatPKR(payment.amount)} ${payment.paymentMethod}`,
+          }),
+        };
+      });
+    }
+    showToast(
+      `Recorded ${formatPKR(payment.amount)} payment${booking ? ` for ${booking.customerName}` : ''}.`,
+    );
 
-    showToast(`Recorded ${formatPKR(payment.amount)} payment for ${booking.customerName}.`);
+    syncInBackground('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'payment', id: payment.id, ...input }),
+    });
     return payment;
   };
 
@@ -625,49 +617,61 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   ) => {
     const current = stateRef.current;
     const booking = current.bookings.find((b) => b.id === id);
-    if (!booking) return;
     const compDate = completedDate || current.settings.referenceDate;
     const now = new Date().toISOString();
 
-    setState((prev) => ({
-      ...prev,
-      bookings: prev.bookings.map((b) =>
-        b.id === id
-          ? { ...b, fulfilmentStatus: 'completed', completedDate: compDate, updatedAt: now }
-          : b,
-      ),
-      auditLogs: appendAudit(prev, {
-        entityType: 'booking',
-        entityId: id,
-        action: 'completed',
-        title: 'Booking Completed',
-        subtitle: `${formatBookingOrderLabel(booking)} · ${booking.customerName}`,
-      }),
-    }));
+    if (booking) {
+      setState((prev) => ({
+        ...prev,
+        bookings: prev.bookings.map((b) =>
+          b.id === id
+            ? { ...b, fulfilmentStatus: 'completed', completedDate: compDate, updatedAt: now }
+            : b,
+        ),
+        auditLogs: appendAudit(prev, {
+          entityType: 'booking',
+          entityId: id,
+          action: 'completed',
+          title: 'Booking Completed',
+          subtitle: `${formatBookingOrderLabel(booking)} · ${booking.customerName}`,
+        }),
+      }));
+    }
+    showToast(
+      `Booking marked completed${booking ? `, ${formatPKR(booking.totalAmount)}` : ''}.`,
+    );
 
-    showToast(`Booking marked completed, ${formatPKR(booking.totalAmount)}.`);
+    syncInBackground('/api/bookings', {
+      method: 'PUT',
+      body: JSON.stringify({ id, action: 'complete', completedDate: compDate }),
+    });
   };
 
   const cancelBooking: StoreContextValue['cancelBooking'] = async (id) => {
     const booking = stateRef.current.bookings.find((b) => b.id === id);
-    if (!booking) return;
     const now = new Date().toISOString();
 
-    setState((prev) => ({
-      ...prev,
-      bookings: prev.bookings.map((b) =>
-        b.id === id ? { ...b, fulfilmentStatus: 'cancelled', updatedAt: now } : b,
-      ),
-      auditLogs: appendAudit(prev, {
-        entityType: 'booking',
-        entityId: id,
-        action: 'cancelled',
-        title: 'Booking Cancelled',
-        subtitle: `${formatBookingOrderLabel(booking)} · ${booking.customerName}`,
-      }),
-    }));
+    if (booking) {
+      setState((prev) => ({
+        ...prev,
+        bookings: prev.bookings.map((b) =>
+          b.id === id ? { ...b, fulfilmentStatus: 'cancelled', updatedAt: now } : b,
+        ),
+        auditLogs: appendAudit(prev, {
+          entityType: 'booking',
+          entityId: id,
+          action: 'cancelled',
+          title: 'Booking Cancelled',
+          subtitle: `${formatBookingOrderLabel(booking)} · ${booking.customerName}`,
+        }),
+      }));
+    }
+    showToast(`Booking${booking ? ` for ${booking.customerName}` : ''} cancelled.`, 'info');
 
-    showToast(`Booking for ${booking.customerName} cancelled.`, 'info');
+    syncInBackground('/api/bookings', {
+      method: 'PUT',
+      body: JSON.stringify({ id, action: 'cancel' }),
+    });
   };
 
   // --- DAILY SALES ---
@@ -691,6 +695,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updatedAt: now,
     };
 
+    // Instant optimistic update
     setState((prev) => ({
       ...prev,
       dailySales: [sale, ...prev.dailySales].sort((a, b) => b.saleDate.localeCompare(a.saleDate)),
@@ -702,54 +707,63 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subtitle: `${sale.saleDate}, ${formatPKR(sale.totalAmount)}`,
       }),
     }));
-
     showToast(`Daily shop sale recorded, ${formatPKR(sale.totalAmount)}.`);
+
+    syncInBackground('/api/sales', {
+      method: 'POST',
+      body: JSON.stringify({ ...input, id: sale.id }),
+    });
     return { ok: true, sale };
   };
 
   const updateDailySale: StoreContextValue['updateDailySale'] = async (id, input) => {
     const existing = stateRef.current.dailySales.find((s) => s.id === id);
-    if (!existing) return;
     const now = new Date().toISOString();
 
-    const newAuditHistory =
-      existing.totalAmount !== input.totalAmount
-        ? [
-            {
-              editedAt: now,
-              previousAmount: existing.totalAmount,
-              newAmount: input.totalAmount,
-              reason: input.editReason.trim() || 'Manual correction',
-            },
-            ...existing.auditHistory,
-          ].slice(0, 50)
-        : existing.auditHistory;
+    if (existing) {
+      const newAuditHistory =
+        existing.totalAmount !== input.totalAmount
+          ? [
+              {
+                editedAt: now,
+                previousAmount: existing.totalAmount,
+                newAmount: input.totalAmount,
+                reason: input.editReason.trim() || 'Manual correction',
+              },
+              ...existing.auditHistory,
+            ].slice(0, 50)
+          : existing.auditHistory;
 
-    const updated: DailySale = {
-      ...existing,
-      saleDate: input.saleDate,
-      totalAmount: input.totalAmount,
-      paymentBreakdown: input.paymentBreakdown,
-      notes: input.notes.trim().slice(0, 1000),
-      auditHistory: newAuditHistory,
-      updatedAt: now,
-    };
+      const updated: DailySale = {
+        ...existing,
+        saleDate: input.saleDate,
+        totalAmount: input.totalAmount,
+        paymentBreakdown: input.paymentBreakdown,
+        notes: input.notes.trim().slice(0, 1000),
+        auditHistory: newAuditHistory,
+        updatedAt: now,
+      };
 
-    setState((prev) => ({
-      ...prev,
-      dailySales: prev.dailySales
-        .map((s) => (s.id === id ? updated : s))
-        .sort((a, b) => b.saleDate.localeCompare(a.saleDate)),
-      auditLogs: appendAudit(prev, {
-        entityType: 'sale',
-        entityId: id,
-        action: 'updated',
-        title: 'Sale Updated',
-        subtitle: `${updated.saleDate}: ${formatPKR(existing.totalAmount)} to ${formatPKR(updated.totalAmount)}`,
-      }),
-    }));
-
+      setState((prev) => ({
+        ...prev,
+        dailySales: prev.dailySales
+          .map((s) => (s.id === id ? updated : s))
+          .sort((a, b) => b.saleDate.localeCompare(a.saleDate)),
+        auditLogs: appendAudit(prev, {
+          entityType: 'sale',
+          entityId: id,
+          action: 'updated',
+          title: 'Sale Updated',
+          subtitle: `${updated.saleDate}: ${formatPKR(existing.totalAmount)} to ${formatPKR(updated.totalAmount)}`,
+        }),
+      }));
+    }
     showToast('Daily sale updated.');
+
+    syncInBackground('/api/sales', {
+      method: 'PUT',
+      body: JSON.stringify({ id, ...input }),
+    });
   };
 
   const deleteDailySale: StoreContextValue['deleteDailySale'] = async (id) => {
@@ -758,6 +772,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       dailySales: prev.dailySales.filter((s) => s.id !== id),
     }));
     showToast('Daily sale entry deleted.', 'info');
+
+    syncInBackground(`/api/sales?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
   };
 
   // --- EXPENSES ---
@@ -779,6 +795,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updatedAt: now,
     };
 
+    // Instant optimistic update
     setState((prev) => ({
       ...prev,
       expenses: [expense, ...prev.expenses].sort((a, b) =>
@@ -792,32 +809,41 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subtitle: `${expense.subCategory}, ${formatPKR(expense.amount)}`,
       }),
     }));
-
     showToast(`Expense saved: ${expense.subCategory}, ${formatPKR(expense.amount)}.`);
+
+    syncInBackground('/api/expenses', {
+      method: 'POST',
+      body: JSON.stringify(expense),
+    });
     return expense;
   };
 
   const updateExpense: StoreContextValue['updateExpense'] = async (id, input) => {
     const existing = stateRef.current.expenses.find((e) => e.id === id);
-    if (!existing) return;
     const now = new Date().toISOString();
-    const mainCategory = input.mainCategory ?? existing.mainCategory;
-    const updated: Expense = {
-      ...existing,
-      ...input,
-      mainCategory,
-      classification: getClassificationForCategory(mainCategory),
-      subCategory: (input.subCategory ?? existing.subCategory).trim().slice(0, 100),
-      description: (input.description ?? existing.description).trim().slice(0, 300),
-      notes: (input.notes ?? existing.notes).trim().slice(0, 1000),
-      updatedAt: now,
-    };
-
-    setState((prev) => ({
-      ...prev,
-      expenses: prev.expenses.map((e) => (e.id === id ? updated : e)),
-    }));
+    if (existing) {
+      const mainCategory = input.mainCategory ?? existing.mainCategory;
+      const updated: Expense = {
+        ...existing,
+        ...input,
+        mainCategory,
+        classification: getClassificationForCategory(mainCategory),
+        subCategory: (input.subCategory ?? existing.subCategory).trim().slice(0, 100),
+        description: (input.description ?? existing.description).trim().slice(0, 300),
+        notes: (input.notes ?? existing.notes).trim().slice(0, 1000),
+        updatedAt: now,
+      };
+      setState((prev) => ({
+        ...prev,
+        expenses: prev.expenses.map((e) => (e.id === id ? updated : e)),
+      }));
+    }
     showToast('Expense updated.');
+
+    syncInBackground('/api/expenses', {
+      method: 'PUT',
+      body: JSON.stringify({ id, ...input }),
+    });
   };
 
   const deleteExpense: StoreContextValue['deleteExpense'] = async (id) => {
@@ -830,6 +856,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         : prev.staffPayments,
     }));
     showToast('Expense deleted.', 'info');
+
+    syncInBackground(`/api/expenses?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
   };
 
   // --- STAFF ---
@@ -859,26 +887,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subtitle: `${member.name}, ${member.employmentType === 'daily_wage' ? 'Daily Wage' : 'Monthly Salary'}`,
       }),
     }));
-
     showToast(`Staff member "${member.name}" added.`);
+
+    syncInBackground('/api/staff', {
+      method: 'POST',
+      body: JSON.stringify(member),
+    });
     return member;
   };
 
   const updateStaffMember: StoreContextValue['updateStaffMember'] = async (id, input) => {
     const existing = stateRef.current.staff.find((s) => s.id === id);
-    if (!existing) return;
     const now = new Date().toISOString();
-    const updated: StaffMember = {
-      ...existing,
-      ...input,
-      updatedAt: now,
-    };
-
-    setState((prev) => ({
-      ...prev,
-      staff: prev.staff.map((s) => (s.id === id ? updated : s)),
-    }));
+    if (existing) {
+      const updated: StaffMember = { ...existing, ...input, updatedAt: now };
+      setState((prev) => ({
+        ...prev,
+        staff: prev.staff.map((s) => (s.id === id ? updated : s)),
+      }));
+    }
     showToast('Staff record updated.');
+
+    syncInBackground('/api/staff', {
+      method: 'PUT',
+      body: JSON.stringify({ id, ...input }),
+    });
   };
 
   const toggleStaffAttendance: StoreContextValue['toggleStaffAttendance'] = async (
@@ -889,90 +922,102 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   ) => {
     const current = stateRef.current;
     const member = current.staff.find((s) => s.id === staffId);
-    if (!member) return;
     const existing = current.staffAttendance.find(
       (a) => a.staffId === staffId && a.attendanceDate === attendanceDate,
     );
+    const attId = generateId('att');
 
     if (!present) {
-      if (!existing) return;
+      if (existing) {
+        setState((prev) => ({
+          ...prev,
+          staffAttendance: prev.staffAttendance.filter((a) => a.id !== existing.id),
+        }));
+      }
+      showToast(
+        `Attendance removed${member ? ` for ${member.name}` : ''}, ${attendanceDate}.`,
+        'info',
+      );
+    } else if (!existing && member) {
+      const now = new Date().toISOString();
+      const record: StaffAttendance = {
+        id: attId,
+        staffId,
+        attendanceDate,
+        present: true,
+        dailyWageSnapshot: member.rateAmount,
+        notes: notes.slice(0, 300),
+        createdAt: now,
+      };
       setState((prev) => ({
         ...prev,
-        staffAttendance: prev.staffAttendance.filter((a) => a.id !== existing.id),
+        staffAttendance: [record, ...prev.staffAttendance],
       }));
-      showToast(`Attendance removed for ${member.name}, ${attendanceDate}.`, 'info');
-      return;
+      showToast(`Marked ${member.name} present on ${attendanceDate}, ${formatPKR(member.rateAmount)}.`);
     }
 
-    if (existing) return;
-    const now = new Date().toISOString();
-    const record: StaffAttendance = {
-      id: generateId('att'),
-      staffId,
-      attendanceDate,
-      present: true,
-      dailyWageSnapshot: member.rateAmount,
-      notes: notes.slice(0, 300),
-      createdAt: now,
-    };
-
-    setState((prev) => ({
-      ...prev,
-      staffAttendance: [record, ...prev.staffAttendance],
-    }));
-
-    showToast(`Marked ${member.name} present on ${attendanceDate}, ${formatPKR(member.rateAmount)}.`);
+    syncInBackground('/api/staff', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'attendance', id: attId, staffId, attendanceDate, present, notes }),
+    });
   };
 
   const recordStaffPayment: StoreContextValue['recordStaffPayment'] = async (input) => {
     const member = stateRef.current.staff.find((s) => s.id === input.staffId);
-    if (!member) throw new Error('Staff member not found');
-
     const now = new Date().toISOString();
+    const paymentId = generateId('sp');
+    const expenseId = generateId('exp');
+
     const payment: StaffPayment = {
-      id: generateId('sp'),
-      staffId: member.id,
+      id: paymentId,
+      staffId: input.staffId,
       paymentDate: input.paymentDate,
       amount: input.amount,
       paymentMethod: input.paymentMethod,
       salaryMonth: input.salaryMonth ?? null,
       description:
         input.description.trim().slice(0, 300) ||
-        `${member.name} ${member.employmentType === 'daily_wage' ? 'Daily Wage' : 'Monthly Salary'} Payment`,
+        `${member?.name || 'Staff'} ${member?.employmentType === 'daily_wage' ? 'Daily Wage' : 'Monthly Salary'} Payment`,
       createdAt: now,
     };
 
-    const linkedExpense: Expense = {
-      id: generateId('exp'),
-      expenseDate: input.paymentDate,
-      mainCategory: 'staff',
-      subCategory: member.employmentType === 'daily_wage' ? 'Daily Wages' : 'Monthly Salaries',
-      classification: 'business',
-      amount: input.amount,
-      paymentMethod: input.paymentMethod,
-      description: `${member.name}, ${payment.description}`.slice(0, 300),
-      notes: input.salaryMonth ? `Salary Month: ${input.salaryMonth}` : 'Staff payroll payout',
-      linkedStaffPaymentId: payment.id,
-      createdAt: now,
-      updatedAt: now,
-    };
+    if (member) {
+      const linkedExpense: Expense = {
+        id: expenseId,
+        expenseDate: input.paymentDate,
+        mainCategory: 'staff',
+        subCategory: member.employmentType === 'daily_wage' ? 'Daily Wages' : 'Monthly Salaries',
+        classification: 'business',
+        amount: input.amount,
+        paymentMethod: input.paymentMethod,
+        description: `${member.name}, ${payment.description}`.slice(0, 300),
+        notes: input.salaryMonth ? `Salary Month: ${input.salaryMonth}` : 'Staff payroll payout',
+        linkedStaffPaymentId: payment.id,
+        createdAt: now,
+        updatedAt: now,
+      };
 
-    setState((prev) => ({
-      ...prev,
-      staffPayments: [payment, ...prev.staffPayments],
-      expenses: [linkedExpense, ...prev.expenses].sort((a, b) =>
-        b.expenseDate.localeCompare(a.expenseDate),
-      ),
-      auditLogs: appendAudit(prev, {
-        entityType: 'staff',
-        entityId: payment.id,
-        action: 'payment_recorded',
-        title: 'Staff Payment Recorded',
-        subtitle: `${member.name}, ${formatPKR(payment.amount)}`,
-      }),
-    }));
+      setState((prev) => ({
+        ...prev,
+        staffPayments: [payment, ...prev.staffPayments],
+        expenses: [linkedExpense, ...prev.expenses].sort((a, b) =>
+          b.expenseDate.localeCompare(a.expenseDate),
+        ),
+        auditLogs: appendAudit(prev, {
+          entityType: 'staff',
+          entityId: payment.id,
+          action: 'payment_recorded',
+          title: 'Staff Payment Recorded',
+          subtitle: `${member.name}, ${formatPKR(payment.amount)}`,
+        }),
+      }));
+    }
+    showToast(`Paid ${formatPKR(payment.amount)}${member ? ` to ${member.name}` : ''}.`);
 
-    showToast(`Paid ${formatPKR(payment.amount)} to ${member.name}.`);
+    syncInBackground('/api/staff', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'payment', id: paymentId, expenseId, ...input }),
+    });
     return payment;
   };
 
@@ -987,16 +1032,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
     }));
     showToast('Business settings saved.');
+
+    syncInBackground('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(partial),
+    });
   };
 
   const value = useMemo<StoreContextValue>(
     () => ({
       state,
+      apiConfigured,
+      dataVersion,
       toast,
       clearToast: () => setToast(null),
       showToast,
       resetAllData,
       importBackupJson,
+      exportBackupData,
       addCustomer,
       updateCustomer,
       deleteCustomer,
@@ -1017,7 +1070,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       recordStaffPayment,
       updateSettings,
     }),
-    [state, toast],
+    [state, apiConfigured, dataVersion, toast],
   );
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;

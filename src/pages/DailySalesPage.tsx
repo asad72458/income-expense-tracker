@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Edit3, History, Plus, Trash2, TrendingUp } from 'lucide-react';
 import { AccountChannelBadge } from '../components/BrandIcons';
 import {
@@ -7,8 +7,10 @@ import {
   type ColumnDef,
 } from '../components/ColumnVisibilityMenu';
 import { Modal } from '../components/Modal';
+import { PaginationBar } from '../components/PaginationBar';
 import { useStore } from '../context/StoreContext';
 import type { DailySale, DateFilterPreset, MoneyChannelId } from '../types/domain';
+import { type PaginationMeta, useCachedApi } from '../utils/apiCache';
 import {
   formatDisplayDate,
   formatPKR,
@@ -86,35 +88,67 @@ export const DailySalesPage: React.FC<DailySalesPageProps> = ({
   onOpenAddSale,
   onEditSale,
 }) => {
-  const { state, deleteDailySale } = useStore();
+  const { state, apiConfigured, dataVersion, deleteDailySale } = useStore();
   const [preset, setPreset] = useState<DateFilterPreset>('month');
   const [customStart, setCustomStart] = useState(state.settings.referenceDate.slice(0, 8) + '01');
   const [customEnd, setCustomEnd] = useState(state.settings.referenceDate);
+  const [page, setPage] = useState(1);
   const [auditSaleId, setAuditSaleId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  useEffect(() => {
+    setPage(1);
+  }, [preset, customStart, customEnd]);
+
   const cols = useColumnVisibility('daily_sales', SALES_COLUMNS);
+
+  const salesUrl = `/api/sales?page=${page}&limit=10&preset=${encodeURIComponent(preset)}&start=${encodeURIComponent(customStart)}&end=${encodeURIComponent(customEnd)}&referenceDate=${encodeURIComponent(state.settings.referenceDate)}`;
+  const { data: apiSales } = useCachedApi<{
+    configured?: boolean;
+    items: DailySale[];
+    pagination: PaginationMeta;
+    summary: { count: number; totalSales: number; averageSale: number; highestSale: number };
+  }>(salesUrl, dataVersion, apiConfigured);
 
   const range = useMemo(
     () => getDateRangeForPreset(preset, state.settings.referenceDate, customStart, customEnd),
     [preset, state.settings.referenceDate, customStart, customEnd],
   );
 
-  const filteredSales = useMemo(() => {
+  const localFilteredSales = useMemo(() => {
     return state.dailySales
       .filter((s) => isDateInRange(s.saleDate, range))
       .sort((a, b) => b.saleDate.localeCompare(a.saleDate));
   }, [state.dailySales, range]);
 
-  const totalSales = useMemo(
-    () => sumMoney(filteredSales.map((s) => s.totalAmount)),
-    [filteredSales],
-  );
-  const averageSale = filteredSales.length > 0 ? totalSales / filteredSales.length : 0;
-  const highestSale =
-    filteredSales.length > 0 ? Math.max(...filteredSales.map((s) => s.totalAmount)) : 0;
+  const pagination: PaginationMeta = useMemo(() => {
+    if (apiSales?.pagination) return apiSales.pagination;
+    const total = localFilteredSales.length;
+    const totalPages = Math.max(1, Math.ceil(total / 10));
+    return { page: Math.min(page, totalPages), limit: 10, total, totalPages };
+  }, [apiSales, localFilteredSales.length, page]);
 
-  const auditSale = state.dailySales.find((s) => s.id === auditSaleId) || null;
+  const filteredSales = useMemo(() => {
+    if (apiSales?.items) return apiSales.items;
+    const start = (pagination.page - 1) * 10;
+    return localFilteredSales.slice(start, start + 10);
+  }, [apiSales, localFilteredSales, pagination.page]);
+
+  const totalDaysCount = apiSales?.summary.count ?? localFilteredSales.length;
+  const totalSales = useMemo(
+    () => apiSales?.summary.totalSales ?? sumMoney(localFilteredSales.map((s) => s.totalAmount)),
+    [apiSales, localFilteredSales],
+  );
+  const averageSale =
+    apiSales?.summary.averageSale ?? (totalDaysCount > 0 ? totalSales / totalDaysCount : 0);
+  const highestSale =
+    apiSales?.summary.highestSale ??
+    (localFilteredSales.length > 0 ? Math.max(...localFilteredSales.map((s) => s.totalAmount)) : 0);
+
+  const auditSale =
+    filteredSales.find((s) => s.id === auditSaleId) ||
+    state.dailySales.find((s) => s.id === auditSaleId) ||
+    null;
 
   return (
     <div className="space-y-3.5 lg:space-y-6">
@@ -135,7 +169,7 @@ export const DailySalesPage: React.FC<DailySalesPageProps> = ({
       <div className="sm:hidden bg-white rounded-[16px] border border-[#E2E8F0] divide-y divide-[#F1F5F9] overflow-hidden">
         <div className="px-4 py-2.5 flex items-center justify-between gap-2">
           <span className="text-[12px] font-medium text-[#64748B]">
-            Total Sales · {filteredSales.length}d
+            Total Sales · {totalDaysCount}d
           </span>
           <span className="font-mono-num text-[14px] font-bold text-[#16A34A] whitespace-nowrap">
             {formatPKR(totalSales)}
@@ -162,7 +196,7 @@ export const DailySalesPage: React.FC<DailySalesPageProps> = ({
           <p className="font-mono-num text-xl font-bold text-[#16A34A] mt-1 whitespace-nowrap">
             {formatPKR(totalSales)}
           </p>
-          <p className="text-[11px] text-[#64748B] mt-0.5">{filteredSales.length} days</p>
+          <p className="text-[11px] text-[#64748B] mt-0.5">{totalDaysCount} days</p>
         </div>
         <div className="bg-white rounded-[14px] border border-[#E2E8F0] p-4">
           <p className="text-xs text-[#64748B]">Daily Average</p>
@@ -421,6 +455,8 @@ export const DailySalesPage: React.FC<DailySalesPageProps> = ({
           </div>
         </div>
       )}
+
+      <PaginationBar pagination={pagination} onPageChange={setPage} />
 
       {/* Edit History */}
       <Modal
