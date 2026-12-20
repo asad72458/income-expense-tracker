@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CalendarDays,
   CheckCircle2,
@@ -86,6 +86,12 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
     highlightedBookingId || null,
   );
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (highlightedBookingId) {
+      setHistoryBookingId(highlightedBookingId);
+    }
+  }, [highlightedBookingId]);
 
   const cols = useColumnVisibility('bookings', BOOKING_COLUMNS);
   const refDate = state.settings.referenceDate;
@@ -717,6 +723,18 @@ export const BookingsPage: React.FC<BookingsPageProps> = ({
                         : ''}
                     </span>
                   </div>
+
+                  {historyBooking.paymentDueDate && (
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="inline-flex items-center gap-2 text-[#64748B] shrink-0">
+                        <CreditCard className="w-4 h-4 text-[#2563EB]" />
+                        Payment Due
+                      </span>
+                      <span className="font-semibold text-[#1E293B] text-right tabular-nums">
+                        {formatShortDate(historyBooking.paymentDueDate)}
+                      </span>
+                    </div>
+                  )}
 
                   <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                     <span className="inline-flex items-center gap-2 text-[#64748B] shrink-0">

@@ -60,6 +60,20 @@ test('validateWorkspaceState rejects malformed payloads and negative financial a
   const badCurrencyState = createSeedState();
   (badCurrencyState.settings as unknown as { currency: string }).currency = 'USD';
   assert.equal(validateWorkspaceState(badCurrencyState).ok, false);
+
+  const badSplitState = createSeedState();
+  badSplitState.dailySales[0] = {
+    ...badSplitState.dailySales[0],
+    paymentBreakdown: { cash: -100, bank: 500 },
+  };
+  assert.equal(validateWorkspaceState(badSplitState).ok, false);
+
+  const badDueDateState = createSeedState();
+  badDueDateState.bookings[0] = {
+    ...badDueDateState.bookings[0],
+    paymentDueDate: 'not-a-date',
+  };
+  assert.equal(validateWorkspaceState(badDueDateState).ok, false);
 });
 
 test('sanitizeWorkspaceKey allows safe keys and falls back to default for unsafe input', () => {

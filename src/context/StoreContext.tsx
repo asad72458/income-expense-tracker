@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { createEmptyState, createSeedState } from '../data/seedData';
+import { createEmptyState } from '../data/seedData';
 import type {
   AppState,
   AuditLog,
@@ -19,10 +19,11 @@ import {
   formatBookingOrderLabel,
   formatPKR,
   getClassificationForCategory,
+  getTodayLocalIsoDate,
   hasDuplicateDailySale,
 } from '../utils/finance';
 
-const LOCAL_STORAGE_KEY = 'biryani_house_workspace_v1';
+const LOCAL_STORAGE_KEY = 'biryani_house_workspace_v2';
 
 function generateId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
@@ -32,35 +33,36 @@ function generateId(prefix: string): string {
 
 function normalizeState(parsed: AppState): AppState {
   const methods = parsed.settings.paymentMethods || [];
-  if (
+  const nextMethods =
     methods.length === 4 &&
     methods[0] === 'Cash' &&
     methods[1] === 'Bank' &&
     methods[2] === 'Wallet' &&
     methods[3] === 'Other'
-  ) {
-    return {
-      ...parsed,
-      settings: {
-        ...parsed.settings,
-        paymentMethods: ['Cash', 'Bank', 'EasyPaisa', 'JazzCash'],
-      },
-    };
-  }
-  return parsed;
+      ? ['Cash', 'Bank', 'EasyPaisa', 'JazzCash']
+      : methods;
+
+  return {
+    ...parsed,
+    settings: {
+      ...parsed.settings,
+      referenceDate: getTodayLocalIsoDate(),
+      paymentMethods: nextMethods.length > 0 ? nextMethods : ['Cash', 'Bank', 'EasyPaisa', 'JazzCash'],
+    },
+  };
 }
 
 function loadLocalState(): AppState {
   try {
     const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (!raw) return createSeedState();
+    if (!raw) return createEmptyState();
     const parsed = JSON.parse(raw) as AppState;
     if (!parsed || !parsed.settings || !Array.isArray(parsed.bookings)) {
-      return createSeedState();
+      return createEmptyState();
     }
     return normalizeState(parsed);
   } catch {
-    return createSeedState();
+    return createEmptyState();
   }
 }
 
@@ -85,6 +87,7 @@ export interface AddBookingInput {
   customerAddress: string;
   bookingDate: string;
   eventDate: string;
+  paymentDueDate?: string | null;
   deliveryTime: string;
   orderTitle?: string;
   deghQuantity: number;
@@ -242,8 +245,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             skipNextRemoteSaveRef.current = true;
             setState(normalizeState(payload.data));
           } else {
-            // First-time Neon initialization: seed current workspace into PostgreSQL
-            void persistToNeon(stateRef.current);
+            // First-time Neon initialization: start at clean zero state in PostgreSQL
+            const freshZeroState = createEmptyState();
+            skipNextRemoteSaveRef.current = true;
+            setState(freshZeroState);
+            void persistToNeon(freshZeroState);
           }
         }
       } catch {
@@ -281,7 +287,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
-      void persistToNeon(stateRef.current);
+      void persistToNeon(stateRef.current).then((ok) => {
+        if (!ok) {
+          setToast({
+            message: 'Cloud sync failed — saved locally. Check your connection.',
+            type: 'error',
+          });
+        }
+      });
     }, 300);
 
     return () => {
@@ -291,6 +304,26 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     };
   }, [state]);
+
+  // Flush any pending debounced cloud save before tab hide/unload
+  useEffect(() => {
+    const flushPendingSave = () => {
+      if (saveTimerRef.current !== null && neonConfiguredRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        void persistToNeon(stateRef.current);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushPendingSave();
+    };
+    window.addEventListener('pagehide', flushPendingSave);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingSave);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
 
   const appendAudit = (
     prev: AppState,
@@ -476,6 +509,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       customerAddress: input.customerAddress.trim().slice(0, 300),
       bookingDate: input.bookingDate,
       eventDate: input.eventDate,
+      paymentDueDate: input.paymentDueDate || null,
       deliveryTime: input.deliveryTime.slice(0, 20),
       orderTitle: cleanOrderTitle,
       deghQuantity: input.deghQuantity,

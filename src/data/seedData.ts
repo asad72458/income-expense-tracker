@@ -1,13 +1,6 @@
 import type { AppState, BusinessSettings } from '../types/domain';
 import { DEFAULT_EXPENSE_CATEGORIES, DEFAULT_SETTINGS } from '../types/domain';
-
-function getTodayLocalIsoDate(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+import { getTodayLocalIsoDate } from '../utils/finance';
 
 export function createEmptyState(existingSettings?: BusinessSettings): AppState {
   const base = existingSettings ?? DEFAULT_SETTINGS;
@@ -72,7 +65,7 @@ export function createSeedState(): AppState {
         jazzcash: 10000,
       },
       paymentMethods: ['Cash', 'Bank', 'EasyPaisa', 'JazzCash'],
-      referenceDate: '2026-12-16',
+      referenceDate: getTodayLocalIsoDate(),
     },
     customers: [
       {

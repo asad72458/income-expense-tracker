@@ -107,6 +107,14 @@ export interface DateRange {
   end: string | null; // YYYY-MM-DD inclusive
 }
 
+export function getTodayLocalIsoDate(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function shiftDate(isoDate: string, deltaDays: number): string {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
@@ -762,6 +770,126 @@ export function computeAccountBalances(
       moneyOut,
       closing,
     };
+  });
+}
+
+export interface BookingAlertItem {
+  id: string;
+  bookingId: string;
+  kind: 'event_overdue' | 'event_today' | 'event_upcoming' | 'payment_due' | 'advance_pending';
+  severity: 'urgent' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  sortDate: string;
+}
+
+/**
+ * Computes actionable booking & payment reminders relative to referenceDate:
+ * - Overdue upcoming bookings (eventDate < today)
+ * - Bookings scheduled for today (eventDate === today)
+ * - Payments overdue or due today (based on paymentDueDate || eventDate)
+ * - Pending advance bookings
+ * - Upcoming bookings or payment due dates within the next 3 days
+ */
+export function computeBookingAlerts(
+  bookings: Booking[],
+  bookingPayments: BookingPayment[],
+  referenceDate: string,
+): BookingAlertItem[] {
+  const items: BookingAlertItem[] = [];
+  const upcomingHorizon = shiftDate(referenceDate, 3);
+
+  for (const b of bookings) {
+    if (b.fulfilmentStatus === 'cancelled') continue;
+    const fin = computeBookingFinancials(b, bookingPayments);
+    const orderLabel = formatBookingOrderLabel(b);
+    const timeSuffix = b.deliveryTime ? ` · ${formatTime12(b.deliveryTime)}` : '';
+
+    // 1. Booking event date reminders (for upcoming bookings)
+    if (b.fulfilmentStatus === 'upcoming') {
+      if (b.eventDate < referenceDate) {
+        items.push({
+          id: `evt-over-${b.id}`,
+          bookingId: b.id,
+          kind: 'event_overdue',
+          severity: 'urgent',
+          title: `Overdue booking: ${b.customerName}`,
+          detail: `${orderLabel} · ${formatShortDate(b.eventDate)}${timeSuffix}`,
+          sortDate: b.eventDate,
+        });
+      } else if (b.eventDate === referenceDate) {
+        items.push({
+          id: `evt-today-${b.id}`,
+          bookingId: b.id,
+          kind: 'event_today',
+          severity: 'urgent',
+          title: `Booking today: ${b.customerName}`,
+          detail: `${orderLabel}${timeSuffix}`,
+          sortDate: b.eventDate,
+        });
+      } else if (b.eventDate <= upcomingHorizon) {
+        items.push({
+          id: `evt-soon-${b.id}`,
+          bookingId: b.id,
+          kind: 'event_upcoming',
+          severity: 'info',
+          title: `Upcoming booking: ${b.customerName}`,
+          detail: `${orderLabel} · ${formatShortDate(b.eventDate)}${timeSuffix}`,
+          sortDate: b.eventDate,
+        });
+      }
+    }
+
+    // 2. Payment reminders (for any non-cancelled booking with remaining balance)
+    if (fin.remainingAmount > 0) {
+      const dueDate = b.paymentDueDate || b.eventDate;
+      if (dueDate <= referenceDate) {
+        items.push({
+          id: `pay-due-${b.id}`,
+          bookingId: b.id,
+          kind: 'payment_due',
+          severity: 'urgent',
+          title:
+            dueDate < referenceDate
+              ? `Overdue payment: ${b.customerName}`
+              : `Payment due today: ${b.customerName}`,
+          detail: `${formatPKR(fin.remainingAmount)} left · ${formatShortDate(dueDate)}`,
+          sortDate: dueDate,
+        });
+      } else if (b.paymentDueDate && b.paymentDueDate <= upcomingHorizon) {
+        items.push({
+          id: `pay-soon-${b.id}`,
+          bookingId: b.id,
+          kind: 'payment_due',
+          severity: 'warning',
+          title: `Payment due soon: ${b.customerName}`,
+          detail: `${formatPKR(fin.remainingAmount)} left · ${formatShortDate(b.paymentDueDate)}`,
+          sortDate: b.paymentDueDate,
+        });
+      } else if (b.fulfilmentStatus === 'upcoming' && fin.paymentStatus === 'pending_advance') {
+        items.push({
+          id: `adv-${b.id}`,
+          bookingId: b.id,
+          kind: 'advance_pending',
+          severity: 'warning',
+          title: `Advance pending: ${b.customerName}`,
+          detail: `${orderLabel} · ${formatPKR(fin.remainingAmount)} · ${formatShortDate(b.eventDate)}`,
+          sortDate: b.eventDate,
+        });
+      }
+    }
+  }
+
+  const severityRank: Record<BookingAlertItem['severity'], number> = {
+    urgent: 0,
+    warning: 1,
+    info: 2,
+  };
+
+  return items.sort((a, b) => {
+    const rankDiff = severityRank[a.severity] - severityRank[b.severity];
+    if (rankDiff !== 0) return rankDiff;
+    return a.sortDate.localeCompare(b.sortDate);
   });
 }
 

@@ -105,7 +105,13 @@ export function validateWorkspaceState(
       !isPlainObject(item) ||
       typeof item.id !== 'string' ||
       !isNonNegativeFiniteNumber(item.totalAmount) ||
-      !isNonNegativeFiniteNumber(item.deghQuantity)
+      !isNonNegativeFiniteNumber(item.deghQuantity) ||
+      !isIsoDate(item.bookingDate) ||
+      !isIsoDate(item.eventDate) ||
+      (item.paymentDueDate !== undefined &&
+        item.paymentDueDate !== null &&
+        item.paymentDueDate !== '' &&
+        !isIsoDate(item.paymentDueDate))
     ) {
       return { ok: false, error: 'Invalid booking record detected.' };
     }
@@ -130,6 +136,17 @@ export function validateWorkspaceState(
       !isIsoDate(item.saleDate)
     ) {
       return { ok: false, error: 'Invalid daily sale record detected.' };
+    }
+    if (item.paymentBreakdown !== undefined) {
+      if (!isPlainObject(item.paymentBreakdown)) {
+        return { ok: false, error: 'Invalid daily sale payment breakdown.' };
+      }
+      for (const ch of ['cash', 'bank', 'easypaisa', 'jazzcash', 'wallet', 'other'] as const) {
+        const val = item.paymentBreakdown[ch];
+        if (val !== undefined && !isNonNegativeFiniteNumber(val)) {
+          return { ok: false, error: `Invalid daily sale ${ch} split amount.` };
+        }
+      }
     }
   }
 

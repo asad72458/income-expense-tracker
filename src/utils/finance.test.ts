@@ -5,6 +5,7 @@ import {
   subMoney,
   sumMoney,
   computeAccountBalances,
+  computeBookingAlerts,
   computeBookingFinancials,
   computeCustomerLedger,
   computeFinancialMetrics,
@@ -12,6 +13,7 @@ import {
   formatBookingOrderLabel,
   formatPKR,
   formatTime12,
+  getTodayLocalIsoDate,
   hasDuplicateDailySale,
 } from './finance';
 import type { AppState, Booking, BookingPayment, Customer } from '../types/domain';
@@ -475,6 +477,188 @@ test('formatTime12 converts 24-hour times to clean 12-hour AM/PM labels', () => 
   assert.equal(formatTime12('12:15'), '12:15 PM');
   assert.equal(formatTime12('09:05'), '9:05 AM');
   assert.equal(formatTime12(''), '');
+});
+
+test('getTodayLocalIsoDate returns a valid YYYY-MM-DD local date', () => {
+  const today = getTodayLocalIsoDate();
+  assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('split 50,000 daily income deducts cash, bank, easypaisa, jazzcash expenses accurately per account', () => {
+  const state = createEmptyState(0);
+  state.settings.openingBalances = { cash: 0, bank: 0, easypaisa: 0, jazzcash: 0 };
+
+  // Today's 50,000 income split across all 4 channels
+  state.dailySales.push({
+    id: 'sale_split',
+    saleDate: '2026-12-20',
+    totalAmount: 50000,
+    paymentBreakdown: { cash: 10000, bank: 20000, easypaisa: 12000, jazzcash: 8000 },
+    notes: 'Split counter sale',
+    auditHistory: [],
+    createdAt: '',
+    updatedAt: '',
+  });
+
+  // Expenses from Cash (home grocery 3,000), Bank (room rent 12,000), EasyPaisa (spices 2,000)
+  state.expenses.push(
+    {
+      id: 'exp_cash',
+      expenseDate: '2026-12-20',
+      mainCategory: 'home',
+      subCategory: 'Household Grocery',
+      classification: 'personal',
+      amount: 3000,
+      paymentMethod: 'Cash',
+      description: 'Home grocery',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+    {
+      id: 'exp_bank',
+      expenseDate: '2026-12-20',
+      mainCategory: 'shop',
+      subCategory: 'Shop Rent',
+      classification: 'business',
+      amount: 12000,
+      paymentMethod: 'Bank',
+      description: 'Room rent',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+    {
+      id: 'exp_ep',
+      expenseDate: '2026-12-20',
+      mainCategory: 'raw_materials',
+      subCategory: 'Spices',
+      classification: 'business',
+      amount: 2000,
+      paymentMethod: 'EasyPaisa',
+      description: 'Spices',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+  );
+
+  const range = { start: '2026-12-20', end: '2026-12-20' };
+  const rows = computeAccountBalances(state, range);
+  const byId = Object.fromEntries(rows.map((r) => [r.channel, r]));
+
+  // Cash: 10,000 - 3,000 = 7,000
+  assert.equal(byId.cash.closing, 7000);
+  // Bank: 20,000 - 12,000 = 8,000
+  assert.equal(byId.bank.closing, 8000);
+  // EasyPaisa: 12,000 - 2,000 = 10,000
+  assert.equal(byId.easypaisa.closing, 10000);
+  // JazzCash: 8,000 untouched
+  assert.equal(byId.jazzcash.closing, 8000);
+
+  const metrics = computeFinancialMetrics(state, range);
+  // Business operating profit excludes home grocery (50,000 - 14,000 = 36,000)
+  assert.equal(metrics.businessOperatingProfit, 36000);
+  // Cash remaining includes all expenses (50,000 - 17,000 = 33,000)
+  assert.equal(metrics.cashRemaining, 33000);
+  assert.equal(sumMoney(rows.map((r) => r.closing)), metrics.cashRemaining);
+});
+
+test('computeBookingAlerts notifies for today events, overdue bookings, payment due dates, and upcoming bookings', () => {
+  const bookings: Booking[] = [
+    {
+      id: 'bk_today',
+      customerId: 'c1',
+      customerName: 'Usman',
+      customerPhone: '0300',
+      customerAddress: '',
+      bookingDate: '2026-12-01',
+      eventDate: '2026-12-10',
+      paymentDueDate: null,
+      deliveryTime: '20:00',
+      deghQuantity: 2,
+      totalAmount: 30000,
+      paymentStatus: 'fully_paid',
+      fulfilmentStatus: 'upcoming',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+    {
+      id: 'bk_pay_due',
+      customerId: 'c2',
+      customerName: 'Bilal',
+      customerPhone: '0301',
+      customerAddress: '',
+      bookingDate: '2026-12-01',
+      eventDate: '2026-12-25',
+      paymentDueDate: '2026-12-10',
+      deliveryTime: '19:00',
+      deghQuantity: 3,
+      totalAmount: 45000,
+      paymentStatus: 'advance_received',
+      fulfilmentStatus: 'upcoming',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+    {
+      id: 'bk_soon',
+      customerId: 'c3',
+      customerName: 'Ayesha',
+      customerPhone: '0302',
+      customerAddress: '',
+      bookingDate: '2026-12-05',
+      eventDate: '2026-12-12',
+      paymentDueDate: null,
+      deliveryTime: '18:00',
+      deghQuantity: 1,
+      totalAmount: 15000,
+      paymentStatus: 'fully_paid',
+      fulfilmentStatus: 'upcoming',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+  ];
+  const payments: BookingPayment[] = [
+    {
+      id: 'p1',
+      bookingId: 'bk_today',
+      customerId: 'c1',
+      paymentDate: '2026-12-01',
+      amount: 30000,
+      paymentMethod: 'Cash',
+      description: 'Full',
+      createdAt: '',
+    },
+    {
+      id: 'p2',
+      bookingId: 'bk_pay_due',
+      customerId: 'c2',
+      paymentDate: '2026-12-01',
+      amount: 15000,
+      paymentMethod: 'Bank',
+      description: 'Advance',
+      createdAt: '',
+    },
+    {
+      id: 'p3',
+      bookingId: 'bk_soon',
+      customerId: 'c3',
+      paymentDate: '2026-12-05',
+      amount: 15000,
+      paymentMethod: 'Cash',
+      description: 'Full',
+      createdAt: '',
+    },
+  ];
+
+  const alerts = computeBookingAlerts(bookings, payments, '2026-12-10');
+  assert.equal(alerts.length, 3);
+  assert.ok(alerts.some((a) => a.bookingId === 'bk_today' && a.kind === 'event_today'));
+  assert.ok(alerts.some((a) => a.bookingId === 'bk_pay_due' && a.kind === 'payment_due'));
+  assert.ok(alerts.some((a) => a.bookingId === 'bk_soon' && a.kind === 'event_upcoming'));
 });
 
 

@@ -5,7 +5,12 @@ import { Modal } from '../components/Modal';
 import { useStore } from '../context/StoreContext';
 import type { BusinessSettings, ExpenseMainCategory } from '../types/domain';
 import { MAIN_CATEGORY_META } from '../types/domain';
-import { addMoney, formatPKR, getInitialOpeningBalances } from '../utils/finance';
+import {
+  addMoney,
+  formatDisplayDate,
+  formatPKR,
+  getInitialOpeningBalances,
+} from '../utils/finance';
 
 export const SettingsPage: React.FC = () => {
   const { state, updateSettings, resetAllData, importBackupJson, showToast } = useStore();
@@ -329,9 +334,9 @@ export const SettingsPage: React.FC = () => {
               onChange={(e) => setDateFormat(e.target.value as BusinessSettings['dateFormat'])}
               className="w-full px-3 py-2.5 text-sm rounded-lg border border-[#E2E8F0] bg-white focus:outline-none focus:border-[#2563EB]"
             >
-              <option value="DD MMM YYYY">Dec 16, 2026</option>
-              <option value="YYYY-MM-DD">2026-12-16</option>
-              <option value="DD/MM/YYYY">16/12/2026</option>
+              <option value="DD MMM YYYY">{formatDisplayDate(referenceDate, 'DD MMM YYYY')}</option>
+              <option value="YYYY-MM-DD">{formatDisplayDate(referenceDate, 'YYYY-MM-DD')}</option>
+              <option value="DD/MM/YYYY">{formatDisplayDate(referenceDate, 'DD/MM/YYYY')}</option>
             </select>
           </div>
         </div>

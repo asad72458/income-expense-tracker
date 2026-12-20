@@ -66,6 +66,7 @@ export interface Booking {
   customerAddress: string;
   bookingDate: string; // YYYY-MM-DD
   eventDate: string; // YYYY-MM-DD
+  paymentDueDate?: string | null; // Optional YYYY-MM-DD reminder date for payment
   deliveryTime: string; // e.g. "20:00" or "8:00 PM"
   orderTitle?: string; // e.g. "1 Biryani Degh", "2 Degh Korma"
   deghQuantity: number;
@@ -192,7 +193,7 @@ export interface BusinessSettings {
   dateFormat: 'DD MMM YYYY' | 'YYYY-MM-DD' | 'DD/MM/YYYY';
   openingCash: number; // Total opening balance across all accounts in PKR
   openingBalances?: AccountOpeningBalances;
-  referenceDate: string; // Active business date (default 2026-12-16)
+  referenceDate: string; // Active business date (defaults to today's local date)
   paymentMethods: string[];
   expenseCategories: ExpenseCategoryConfig;
 }
@@ -277,6 +278,14 @@ export const DEFAULT_EXPENSE_CATEGORIES: ExpenseCategoryConfig = {
   personal: ['Daily Personal Spending', 'Personal Withdrawals', 'Other Personal Expenses'],
 };
 
+function getLocalTodayIso(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export const DEFAULT_SETTINGS: BusinessSettings = {
   businessName: 'Biryani House',
   tagline: 'Taste Beyond Time',
@@ -285,14 +294,14 @@ export const DEFAULT_SETTINGS: BusinessSettings = {
   address: 'Main Boulevard, Gulberg III, Lahore',
   currency: 'PKR',
   dateFormat: 'DD MMM YYYY',
-  openingCash: 120000,
+  openingCash: 0,
   openingBalances: {
-    cash: 75000,
-    bank: 35000,
-    easypaisa: 5000,
-    jazzcash: 5000,
+    cash: 0,
+    bank: 0,
+    easypaisa: 0,
+    jazzcash: 0,
   },
-  referenceDate: '2026-12-16',
+  referenceDate: getLocalTodayIso(),
   paymentMethods: ['Cash', 'Bank', 'EasyPaisa', 'JazzCash'],
   expenseCategories: DEFAULT_EXPENSE_CATEGORIES,
 };

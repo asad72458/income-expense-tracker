@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Calculator } from 'lucide-react';
 import { Modal } from './Modal';
 import { useStore } from '../context/StoreContext';
@@ -11,10 +11,14 @@ import type {
 } from '../types/domain';
 import { MAIN_CATEGORY_META } from '../types/domain';
 import {
+  addMoney,
+  computeAccountBalances,
   computeBookingFinancials,
   formatBookingOrderLabel,
   formatPKR,
   hasDuplicateDailySale,
+  normalizeMoneyChannel,
+  subMoney,
 } from '../utils/finance';
 
 // ---------------------------------------------------------------------------
@@ -81,6 +85,14 @@ export const DailySaleModal: React.FC<{
   const isDuplicateDate =
     !editingSale && hasDuplicateDailySale(state.dailySales, saleDate);
 
+  const parsedTotalNum = Number(totalAmount) || 0;
+  const splitCashNum = Number(cash) || 0;
+  const splitBankNum = Number(bank) || 0;
+  const splitEpNum = Number(easypaisa) || 0;
+  const splitJcNum = Number(jazzcash) || 0;
+  const splitSum = addMoney(addMoney(splitCashNum, splitBankNum), addMoney(splitEpNum, splitJcNum));
+  const splitRemaining = subMoney(parsedTotalNum, splitSum);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -94,12 +106,32 @@ export const DailySaleModal: React.FC<{
       return;
     }
 
+    if (showBreakdown) {
+      const splitValues = [splitCashNum, splitBankNum, splitEpNum, splitJcNum];
+      if (splitValues.some((v) => !Number.isFinite(v) || v < 0)) {
+        setError('Split payment amounts cannot be negative.');
+        return;
+      }
+      if (splitSum > parsedTotal) {
+        setError(
+          `Payment split total (${formatPKR(splitSum)}) cannot exceed Total Shop Sales (${formatPKR(parsedTotal)}).`,
+        );
+        return;
+      }
+      if (splitSum !== parsedTotal) {
+        setError(
+          `Payment split total (${formatPKR(splitSum)}) must equal Total Shop Sales (${formatPKR(parsedTotal)}). Remaining: ${formatPKR(splitRemaining)}.`,
+        );
+        return;
+      }
+    }
+
     const breakdown = showBreakdown
       ? {
-          cash: Number(cash) || 0,
-          bank: Number(bank) || 0,
-          easypaisa: Number(easypaisa) || 0,
-          jazzcash: Number(jazzcash) || 0,
+          cash: splitCashNum,
+          bank: splitBankNum,
+          easypaisa: splitEpNum,
+          jazzcash: splitJcNum,
         }
       : undefined;
 
@@ -262,6 +294,34 @@ export const DailySaleModal: React.FC<{
                   className="w-full px-2.5 py-2 text-xs bg-white rounded-md border border-[#E2E8F0] tabular-nums focus:outline-none focus:border-[#2563EB]"
                 />
               </div>
+              {parsedTotalNum > 0 && (
+                <div className="col-span-2 sm:col-span-4 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] text-[11px]">
+                  <span
+                    className={`font-semibold tabular-nums ${
+                      splitRemaining < 0
+                        ? 'text-[#DC2626]'
+                        : splitRemaining === 0
+                          ? 'text-[#16A34A]'
+                          : 'text-[#475569]'
+                    }`}
+                  >
+                    {splitRemaining < 0
+                      ? `Over by ${formatPKR(Math.abs(splitRemaining))}`
+                      : splitRemaining === 0
+                        ? `Matched: ${formatPKR(splitSum)} / ${formatPKR(parsedTotalNum)}`
+                        : `Remaining to split: ${formatPKR(splitRemaining)}`}
+                  </span>
+                  {splitRemaining > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCash(String(addMoney(splitCashNum, splitRemaining)))}
+                      className="text-[11px] font-semibold text-[#2563EB] hover:underline"
+                    >
+                      Put {formatPKR(splitRemaining)} in Cash
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -332,6 +392,7 @@ export const BookingModal: React.FC<{
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerAddress, setCustomerAddress] = useState('');
   const [eventDate, setEventDate] = useState(state.settings.referenceDate);
+  const [paymentDueDate, setPaymentDueDate] = useState('');
   const [deliveryTime, setDeliveryTime] = useState('20:00');
   const [orderTitle, setOrderTitle] = useState('');
   const [deghQuantity, setDeghQuantity] = useState('');
@@ -352,6 +413,7 @@ export const BookingModal: React.FC<{
       setCustomerPhone(editingBooking.customerPhone);
       setCustomerAddress(editingBooking.customerAddress);
       setEventDate(editingBooking.eventDate);
+      setPaymentDueDate(editingBooking.paymentDueDate || '');
       setDeliveryTime(editingBooking.deliveryTime || '20:00');
       setOrderTitle(editingBooking.orderTitle || '');
       setDeghQuantity(String(editingBooking.deghQuantity));
@@ -366,6 +428,7 @@ export const BookingModal: React.FC<{
       setCustomerPhone(preselectedCustomer.phone);
       setCustomerAddress(preselectedCustomer.address);
       setEventDate(state.settings.referenceDate);
+      setPaymentDueDate('');
       setDeliveryTime('20:00');
       setOrderTitle('');
       setDeghQuantity('');
@@ -380,6 +443,7 @@ export const BookingModal: React.FC<{
       setCustomerPhone('');
       setCustomerAddress('');
       setEventDate(state.settings.referenceDate);
+      setPaymentDueDate('');
       setDeliveryTime('20:00');
       setOrderTitle('');
       setDeghQuantity('');
@@ -435,6 +499,10 @@ export const BookingModal: React.FC<{
       setError('Total amount must be greater than 0.');
       return;
     }
+    if (!editingBooking && parsedAdvance < 0) {
+      setError('Advance payment cannot be negative.');
+      return;
+    }
     if (!editingBooking && parsedAdvance > parsedTotal) {
       setError('Advance cannot exceed total amount.');
       return;
@@ -453,6 +521,7 @@ export const BookingModal: React.FC<{
           customerAddress,
           bookingDate: effectiveBookingDate,
           eventDate,
+          paymentDueDate: paymentDueDate || null,
           deliveryTime,
           orderTitle: orderTitle.trim() || undefined,
           deghQuantity: qty,
@@ -468,6 +537,7 @@ export const BookingModal: React.FC<{
           customerAddress,
           bookingDate: effectiveBookingDate,
           eventDate,
+          paymentDueDate: paymentDueDate || null,
           deliveryTime,
           orderTitle: orderTitle.trim() || undefined,
           deghQuantity: qty,
@@ -565,7 +635,7 @@ export const BookingModal: React.FC<{
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-3.5 sm:gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 sm:gap-4">
           <div>
             <label htmlFor="bk-event-date" className="block text-xs font-medium text-[#1E293B] mb-1.5">
               Event Date
@@ -576,6 +646,18 @@ export const BookingModal: React.FC<{
               value={eventDate}
               onChange={(e) => setEventDate(e.target.value)}
               required
+              className="w-full px-3 py-2.5 text-sm rounded-lg border border-[#E2E8F0] focus:outline-none focus:border-[#2563EB]"
+            />
+          </div>
+          <div>
+            <label htmlFor="bk-due-date" className="block text-xs font-medium text-[#1E293B] mb-1.5">
+              Payment Due Date <span className="text-[#94A3B8] font-normal">(optional)</span>
+            </label>
+            <input
+              id="bk-due-date"
+              type="date"
+              value={paymentDueDate}
+              onChange={(e) => setPaymentDueDate(e.target.value)}
               className="w-full px-3 py-2.5 text-sm rounded-lg border border-[#E2E8F0] focus:outline-none focus:border-[#2563EB]"
             />
           </div>
@@ -1015,6 +1097,17 @@ export const ExpenseModal: React.FC<{
 
   const classification = MAIN_CATEGORY_META[mainCategory].classification;
 
+  const accountBalances = useMemo(() => computeAccountBalances(state), [state]);
+  const selectedChannelId = normalizeMoneyChannel(paymentMethod);
+  const selectedAccount = accountBalances.find((a) => a.channel === selectedChannelId);
+  const currentChannelBalance = selectedAccount?.closing ?? 0;
+  const effectiveAvailableBalance =
+    editingExpense && normalizeMoneyChannel(editingExpense.paymentMethod) === selectedChannelId
+      ? addMoney(currentChannelBalance, editingExpense.amount)
+      : currentChannelBalance;
+  const parsedExpenseAmount = Number(amount) || 0;
+  const projectedBalanceAfterExpense = subMoney(effectiveAvailableBalance, parsedExpenseAmount);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -1174,8 +1267,29 @@ export const ExpenseModal: React.FC<{
                 </option>
               ))}
             </select>
+            <p className="text-[11px] text-[#64748B] mt-1 tabular-nums">
+              Available in {selectedAccount?.label || paymentMethod}:{' '}
+              <span
+                className={`font-semibold ${
+                  effectiveAvailableBalance < 0 ? 'text-[#DC2626]' : 'text-[#1E293B]'
+                }`}
+              >
+                {formatPKR(effectiveAvailableBalance)}
+              </span>
+            </p>
           </div>
         </div>
+
+        {parsedExpenseAmount > 0 && projectedBalanceAfterExpense < 0 && (
+          <div className="flex items-start gap-2 p-2.5 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#B45309]">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {selectedAccount?.label || paymentMethod} balance will become{' '}
+              <strong className="font-mono-num">{formatPKR(projectedBalanceAfterExpense)}</strong>{' '}
+              after deducting this expense.
+            </span>
+          </div>
+        )}
 
         <div>
           <label htmlFor="exp-notes" className="block text-xs font-medium text-[#1E293B] mb-1.5">

@@ -24,7 +24,7 @@ import { Modal } from './Modal';
 import { useStore } from '../context/StoreContext';
 import type { NavSection } from '../types/domain';
 import {
-  computeBookingFinancials,
+  computeBookingAlerts,
   computeFinancialMetrics,
   formatBookingOrderLabel,
   formatDisplayDate,
@@ -99,29 +99,21 @@ export const AppShell: React.FC<AppShellProps> = ({
     [state],
   );
 
-  const alerts = useMemo(() => {
-    const items: Array<{ id: string; title: string; detail: string; bookingId: string }> = [];
-    for (const b of state.bookings) {
-      if (b.fulfilmentStatus !== 'upcoming') continue;
-      const fin = computeBookingFinancials(b, state.bookingPayments);
-      if (fin.paymentStatus === 'pending_advance') {
-        items.push({
-          id: `adv-${b.id}`,
-          title: `Advance due: ${b.customerName}`,
-          detail: `${formatBookingOrderLabel(b)} · ${formatShortDate(b.eventDate)}`,
-          bookingId: b.id,
-        });
-      } else if (fin.remainingAmount > 0 && b.eventDate <= state.settings.referenceDate) {
-        items.push({
-          id: `due-${b.id}`,
-          title: `Payment due: ${b.customerName}`,
-          detail: `${formatPKR(fin.remainingAmount)} left`,
-          bookingId: b.id,
-        });
-      }
-    }
-    return items.slice(0, 6);
-  }, [state.bookings, state.bookingPayments, state.settings.referenceDate]);
+  const alerts = useMemo(
+    () =>
+      computeBookingAlerts(
+        state.bookings,
+        state.bookingPayments,
+        state.settings.referenceDate,
+      ).slice(0, 10),
+    [state.bookings, state.bookingPayments, state.settings.referenceDate],
+  );
+
+  const alertDotColor = (severity: 'urgent' | 'warning' | 'info') => {
+    if (severity === 'urgent') return 'bg-[#DC2626]';
+    if (severity === 'warning') return 'bg-[#D97706]';
+    return 'bg-[#2563EB]';
+  };
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -538,10 +530,16 @@ export const AppShell: React.FC<AppShellProps> = ({
                               onSelectBookingFromSearch(al.bookingId);
                               setNotifOpen(false);
                             }}
-                            className="w-full text-left px-4 py-3 hover:bg-[#F8FAFC] transition-colors"
+                            className="w-full text-left px-4 py-3 hover:bg-[#F8FAFC] transition-colors flex items-start gap-2.5"
                           >
-                            <p className="text-xs font-semibold text-[#1E293B]">{al.title}</p>
-                            <p className="text-xs text-[#64748B] mt-0.5">{al.detail}</p>
+                            <span
+                              className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${alertDotColor(al.severity)}`}
+                              aria-hidden="true"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#1E293B]">{al.title}</p>
+                              <p className="text-xs text-[#64748B] mt-0.5">{al.detail}</p>
+                            </div>
                           </button>
                         ))
                       )}
@@ -880,9 +878,15 @@ export const AppShell: React.FC<AppShellProps> = ({
                 }}
                 className="w-full text-left px-4 py-3.5 bg-white active:bg-[#F8FAFC] flex items-center justify-between gap-3"
               >
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-[#1E293B] truncate">{al.title}</p>
-                  <p className="text-xs text-[#64748B] mt-0.5 truncate">{al.detail}</p>
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span
+                    className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${alertDotColor(al.severity)}`}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-[#1E293B] truncate">{al.title}</p>
+                    <p className="text-xs text-[#64748B] mt-0.5 truncate">{al.detail}</p>
+                  </div>
                 </div>
                 <ChevronRight className="w-4 h-4 text-[#94A3B8] shrink-0" />
               </button>
