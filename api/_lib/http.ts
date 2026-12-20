@@ -42,9 +42,11 @@ export function paginateArray<T>(
   };
 }
 
-export async function readJsonBody(
-  req: ApiRequest,
-): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
+export type JsonBodyResult =
+  | { ok: true; data: unknown; status?: undefined; error?: undefined }
+  | { ok: false; data?: undefined; status: number; error: string };
+
+export async function readJsonBody(req: ApiRequest): Promise<JsonBodyResult> {
   if (req.body !== undefined) {
     if (typeof req.body === 'string') {
       try {

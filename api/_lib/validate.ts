@@ -26,7 +26,7 @@ function isIsoDate(value: unknown): value is string {
 function validateCollectionArray(
   obj: Record<string, unknown>,
   key: keyof AppState,
-): { ok: true; items: unknown[] } | { ok: false; error: string } {
+): { ok: true; items: unknown[]; error?: undefined } | { ok: false; items?: undefined; error: string } {
   const val = obj[key];
   if (!Array.isArray(val)) {
     return { ok: false, error: `Invalid or missing "${String(key)}" list.` };
@@ -39,7 +39,9 @@ function validateCollectionArray(
 
 export function validateWorkspaceState(
   payload: unknown,
-): { ok: true; state: AppState } | { ok: false; error: string } {
+):
+  | { ok: true; state: AppState; error?: undefined }
+  | { ok: false; state?: undefined; error: string } {
   if (!isPlainObject(payload)) {
     return { ok: false, error: 'Workspace payload must be a JSON object.' };
   }
@@ -96,7 +98,7 @@ export function validateWorkspaceState(
 
   for (const col of requiredCollections) {
     const check = validateCollectionArray(payload, col);
-    if (!check.ok) return check;
+    if (!check.ok) return { ok: false, error: check.error };
   }
 
   // Validate monetary invariants on core financial records
